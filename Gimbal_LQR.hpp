@@ -104,6 +104,22 @@ class Gimbal_LQR
     ///< Angle-error gain K(1) (N·m/rad)
     float k_omega;  ///< 角速度误差增益，对应 K(2) (N·m·s/rad)
     ///< Angular-velocity-error gain K(2) (N·m·s/rad)
+
+    /**
+     * @brief 根据角度和角速度误差计算 yaw 轴 LQR 反馈力矩。
+     *        Compute yaw LQR feedback torque from angle and angular-velocity errors.
+     *
+     * @param angle_error 目标角度减实测角度 (rad)。
+     *                    Reference angle minus measured angle (rad).
+     * @param omega_error 目标角速度减实测角速度 (rad/s)。
+     *                    Reference angular velocity minus measured angular velocity (rad/s).
+     * @return yaw LQR 反馈力矩 (N·m)。
+     *         Yaw LQR feedback torque (N·m).
+     */
+    constexpr float CalculateFeedback(float angle_error, float omega_error) const
+    {
+      return k_theta * angle_error + k_omega * omega_error;
+    }
   };
 
   /**
@@ -640,8 +656,7 @@ class Gimbal_LQR
     last_pit_omega_ = target_pit_omega;
     const float YAW_ERROR = target_yaw_angle - euler_.Yaw();
     const float YAW_OMEGA_ERROR = target_yaw_dot_ - gyro_data_.z();
-    const float YAW_FEEDBACK = yaw_lqr_.k_theta * YAW_ERROR +
-                               yaw_lqr_.k_omega * YAW_OMEGA_ERROR;
+    const float YAW_FEEDBACK = yaw_lqr_.CalculateFeedback(YAW_ERROR, YAW_OMEGA_ERROR);
     const float INERTIA_FF = j_yaw_ * target_yaw_ddot_;
     const float DAMPING_FF = yaw_k_ * motor_yaw_feedback_.omega;
     const float FRICTION_RATE = target_yaw_dot_ + yaw_fc_error_gain_ * YAW_ERROR;
