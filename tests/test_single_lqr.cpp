@@ -3,12 +3,12 @@
 #include <cmath>
 #include <iostream>
 
-#include "single_lqr.hpp"
+#include "Gimbal_LQR.hpp"
 constexpr float YAW_FC = .06300068600582383f;
 constexpr float INERTIA = .005505764873850784f;
 constexpr float DAMPING = .03659462621840192f;
 constexpr float TORQUE_LIMIT = 1.0f;
-constexpr SingleLqr::Param GAINS{1.95538256f, .12260207f};
+constexpr Gimbal_LQR::Gains GAINS{1.95538256f, .12260207f};
 
 void Sim(float inertia, float damping, float friction, float stiffness,
          bool noise) {
@@ -30,7 +30,7 @@ void Sim(float inertia, float damping, float friction, float stiffness,
     float target = n < 1000 ? .04f : n < 2000 ? -.04f : n < 3000 ? .02f : 0;
     float gyro = w + (noise ? .03f * std::sin(6.2831853f * 80 * n * .002f) : 0);
     const float ANGLE_ERROR = target - q;
-    const float FEEDBACK = SingleLqr::Calculate(GAINS, ANGLE_ERROR, -gyro);
+    const float FEEDBACK = GAINS.CalculateFeedback(ANGLE_ERROR, -gyro);
     const float FRICTION_FEEDFORWARD =
         YAW_FC * std::tanh(3.0f * ANGLE_ERROR / .03f);
     u = std::clamp(FEEDBACK + FRICTION_FEEDFORWARD, -TORQUE_LIMIT,
@@ -48,17 +48,17 @@ void Sim(float inertia, float damping, float friction, float stiffness,
   assert(peak < .12f);
 }
 int main() {
-  constexpr SingleLqr::Param TEST_GAINS{2, 4};
-  static_assert(SingleLqr::Calculate(TEST_GAINS, 0, 0) == 0);
-  static_assert(SingleLqr::Calculate(TEST_GAINS, 1, 0) == 2);
-  static_assert(SingleLqr::Calculate(TEST_GAINS, 0, 1) == 4);
-  static_assert(SingleLqr::Calculate(TEST_GAINS, 1, -.25f) == 1);
-  static_assert(SingleLqr::Calculate(TEST_GAINS, -10, 0) == -20);
+  constexpr Gimbal_LQR::Gains TEST_GAINS{2, 4};
+  static_assert(TEST_GAINS.CalculateFeedback(0, 0) == 0);
+  static_assert(TEST_GAINS.CalculateFeedback(1, 0) == 2);
+  static_assert(TEST_GAINS.CalculateFeedback(0, 1) == 4);
+  static_assert(TEST_GAINS.CalculateFeedback(1, -.25f) == 1);
+  static_assert(TEST_GAINS.CalculateFeedback(-10, 0) == -20);
 
   Sim(INERTIA, DAMPING, YAW_FC, 0, false);
   Sim(INERTIA * .8f, .034f, .060f, 0, true);
   Sim(INERTIA * 1.2f, .044f, .065f, 0, true);
   Sim(INERTIA, DAMPING, YAW_FC, .75f, true);
   std::cout
-      << "PASS: LQR multiplication and caller-side compensation/limits.\n";
+      << "PASS: Gimbal_LQR feedback and simulated compensation/limits.\n";
 }

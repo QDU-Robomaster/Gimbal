@@ -16,6 +16,16 @@ Gimbal control module with three yaw controllers: cascaded PID, single-axis LQR,
 
 Select and instantiate one controller in the C++ application. The existing xrobot module `QDU-Robomaster/Gimbal` uses [Gimbal.hpp](Gimbal.hpp), which is documented in the sections below.
 
+### 参数辨识 / Parameter identification
+
+在实际装配的云台上用 [SysID](https://github.com/QDU-Robomaster/SysID) 辨识等效转动惯量 `J`、粘性阻尼 `B` 和库仑摩擦 `Fc`，复测后再用于建模和补偿。Use [SysID](https://github.com/QDU-Robomaster/SysID) to identify and validate the effective inertia `J`, viscous damping `B`, and Coulomb friction `Fc` of the assembled gimbal.
+
+- `J` (kg·m²) 填入 `j_yaw`，用于惯量前馈、LQR 版的 LESO 和 SMC 版的 EISMC 模型。 / Set `j_yaw` to the identified inertia for feedforward and for the LESO or EISMC model when used.
+- 用辨识的 `J`、`B` (N·m·s/rad) 替换 [MATLAB 单轴 LQR 脚本](tools/design_single_lqr.m) 中的 `J`、`b`。按实际控制周期 `Ts` 和选定的 `Q`、`R` 求出 `K`，填入 `Gimbal_LQR::Gains`。 / Replace the example `J` and `b` in the [MATLAB design script](tools/design_single_lqr.m) with the identified values. Compute `K` for the actual sample period `Ts` and chosen `Q` and `R`, then set `Gimbal_LQR::Gains`.
+- `Fc` (N·m) 可作为 `yaw_fc` 的初值，经实机复测后确认。 / Use the identified Coulomb friction as a starting value for `yaw_fc` and verify it on the hardware.
+
+单轴 LQR 的增益接口和验证方法见[调参文档](docs/single_lqr.md)。See the [single-axis LQR guide](docs/single_lqr.md) for the gain interface and validation.
+
 ## 1. 模块作用 / Purpose
 
 构造时，Gimbal 创建线程 `GimbalThread`（栈深 `param.task_stack_depth`，优先级 `param.thread_priority`）。线程订阅云台命令、姿态欧拉角和角速度三个 Topic，每轮依次刷新电机反馈、解析命令、计算并下发输出，然后休眠 2 ms。
@@ -229,13 +239,6 @@ Dependencies:
 
 Hardware: pitch and yaw motors implementing the `Motor` interface, and a gimbal IMU with attitude estimation that publishes the Euler angle and angular velocity Topics.
 
-
-## Standalone single-axis LQR (single_lqr branch)
-
-[`single_lqr.hpp`](single_lqr.hpp) computes feedback torque from angle and rate
-errors. Use [`tools/design_single_lqr.m`](tools/design_single_lqr.m) to calculate
-the gains. The calling application supplies the errors and applies feedforward
-and motor limits. See [docs/single_lqr.md](docs/single_lqr.md) for the API and units.
 
 ## 独立双 yaw 控制器
 
