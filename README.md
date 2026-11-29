@@ -1,6 +1,20 @@
 # Gimbal
 
-云台控制模块：pitch / yaw 两轴的角度环与角速度环闭环控制 / Gimbal control Module with cascaded angle and angular-velocity loops on the pitch and yaw axes
+云台控制模块，提供串级 PID、单轴 LQR 和 EISMC 三种 yaw 控制版本。三种版本的 pitch 均使用串级 PID。
+
+Gimbal control module with three yaw controllers: cascaded PID, single-axis LQR, and EISMC. All three use cascaded PID on pitch.
+
+## 控制器选择 / Controller variants
+
+| 头文件 / Header | yaw 控制与配置 / Yaw control and configuration |
+| --- | --- |
+| [Gimbal_PID.hpp](Gimbal_PID.hpp) | 串级 PID。用 `yaw_fc` 配置库仑摩擦补偿幅值。 / Cascaded PID with Coulomb friction compensation configured through `yaw_fc`. |
+| [Gimbal_LQR.hpp](Gimbal_LQR.hpp) | 单轴 LQR。将 MATLAB 算出的 `K(1)`、`K(2)` 分别填入 `k_theta`、`k_omega`，可通过 `yaw_eso` 启用 LESO。 / Single-axis LQR with MATLAB gains `K(1)` and `K(2)` mapped to `k_theta` and `k_omega`, and optional LESO through `yaw_eso`. |
+| [Gimbal_SMC.hpp](Gimbal_SMC.hpp) | 使用 SMC 库的 EISMC。调用工程需提供 `EISMC.hpp` 及其对应的 LibXR 应用框架。 / EISMC from the SMC library. The application supplies `EISMC.hpp` and its compatible LibXR application framework. |
+
+在 C++ 工程中选择并实例化一个控制器。现有 xrobot 配置 `QDU-Robomaster/Gimbal` 继续使用 [Gimbal.hpp](Gimbal.hpp)，以下各节描述这个默认入口。
+
+Select and instantiate one controller in the C++ application. The existing xrobot module `QDU-Robomaster/Gimbal` uses [Gimbal.hpp](Gimbal.hpp), which is documented in the sections below.
 
 ## 1. 模块作用 / Purpose
 
