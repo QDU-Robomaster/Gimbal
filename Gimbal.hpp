@@ -409,6 +409,13 @@ enum class GimbalEvent : uint8_t {
       float target_yaw_angle = 0.0f;
       float target_yaw_cmd_float = 0.0f;
 
+      if (current_mode_ == GimbalEvent::SET_MODE_RELAX) {
+        motor_yaw_->Relax();
+        motor_pit_->Relax();
+        motor_fold_->Relax();
+        return;
+      }
+
       PitchLimit(target_pit_cmd_, euler_.Pitch(), motor_pit_feedback_.abs_angle,
                  pit_max_angle_, pit_min_angle_, reverse_flag_);
 
@@ -426,7 +433,7 @@ enum class GimbalEvent : uint8_t {
             target_yaw_angle = 0.35f;
             target_yaw_cmd_float = 0.0f;
             Motor_to_Euler(target_yaw_cmd_float, motor_yaw_feedback_.abs_angle,
-                           target_yaw_angle, euler_.Yaw(), 1.0f);
+                           target_yaw_angle, euler_.Yaw(), reverse_flag_);
             target_yaw_cmd_ = target_yaw_cmd_float;
             if (AtAbsTarget(euler_.Yaw(), target_yaw_cmd_float, sol)) {
               fold_process++;
@@ -437,18 +444,13 @@ enum class GimbalEvent : uint8_t {
             fold_yaw_data.euler_yaw_angle = euler_.Yaw();
             target_pit_angle = 0.07f;
             Motor_to_Euler(target_pit_cmd_, motor_pit_feedback_.abs_angle,
-                           target_pit_angle, euler_.Pitch(), 1.0f);
+                           target_pit_angle, euler_.Pitch(), reverse_flag_);
             if (AtAbsTarget(euler_.Pitch(), target_pit_cmd_, 0.07f)) {
               fold_process++;
             }
             break;
           case 3:
             target_fold_ = -2.55f;
-            // target_yaw_angle = 0.35f;
-            // target_yaw_cmd_float = 0.0f;
-            // Motor_to_Euler(target_yaw_cmd_float, motor_yaw_feedback_.abs_angle,
-            //                target_yaw_angle, euler_.Yaw(), 1.0f);
-            // target_yaw_cmd_ = target_yaw_cmd_float;
           default:
             break;
         }
@@ -475,12 +477,7 @@ enum class GimbalEvent : uint8_t {
       auto fold_motor_cmd = Motor::MotorCmd(
           {.mode = Motor::ControlMode::MODE_TORQUE, .torque = out_fold});
 
-      if (current_mode_ == GimbalEvent::SET_MODE_RELAX) {
-        motor_yaw_->Relax();
-        motor_pit_->Relax();
-        motor_fold_->Relax();
-        return;
-      }
+
 
       auto motor_control = [&](Motor* motor, const Motor::Feedback& fb,
                                const Motor::MotorCmd& cmd) {
@@ -713,6 +710,16 @@ enum class GimbalEvent : uint8_t {
       return feedforward;
     }
 
+    void ResetPID() {
+      pid_pit_angle_.Reset();
+      pid_pit_omega_.Reset();
+      pid_yaw_angle_.Reset();
+      pid_yaw_omega_.Reset();
+      pid_fold_angle_.Reset();
+      pid_fold_omega_.Reset();
+      pid_fold_velocity_.Reset();
+    }
+
     /**
      * @brief 设置云台模式 —— 模式切换时的状态重置
      * @param gimbal_event
@@ -738,12 +745,7 @@ enum class GimbalEvent : uint8_t {
           motor_yaw_->Disable();
           motor_pit_->Disable();
           motor_fold_->Disable();
-          pid_pit_angle_.Reset();
-          pid_pit_omega_.Reset();
-          pid_yaw_angle_.Reset();
-          pid_yaw_omega_.Reset();
-          pid_fold_angle_.Reset();
-          pid_fold_omega_.Reset();
+          ResetPID();
           target_pit_cmd_ = 0.0f;
           target_yaw_cmd_ = 0.0f;
           target_yaw_dot_ = 0.0f;
@@ -755,10 +757,7 @@ enum class GimbalEvent : uint8_t {
         case GimbalEvent::SET_MODE_COMMON:
           target_pit_cmd_ = euler_.Pitch();
           target_yaw_cmd_ = euler_.Yaw();
-          pid_pit_angle_.Reset();
-          pid_pit_omega_.Reset();
-          pid_yaw_angle_.Reset();
-          pid_yaw_omega_.Reset();
+          ResetPID();
           last_pit_omega_ = 0.0f;
           last_yaw_omega_ = 0.0f;
           target_yaw_dot_ = 0.0f;
@@ -771,10 +770,7 @@ enum class GimbalEvent : uint8_t {
           patrol_start_time = LibXR::Timebase::GetMilliseconds();
           target_pit_cmd_ = euler_.Pitch();
           target_yaw_cmd_ = euler_.Yaw();
-          pid_pit_angle_.Reset();
-          pid_pit_omega_.Reset();
-          pid_yaw_angle_.Reset();
-          pid_yaw_omega_.Reset();
+          ResetPID();
           last_pit_omega_ = 0.0f;
           last_yaw_omega_ = 0.0f;
           target_yaw_dot_ = 0.0f;
@@ -787,10 +783,7 @@ enum class GimbalEvent : uint8_t {
 
           target_pit_cmd_ = euler_.Pitch();
           target_yaw_cmd_ = euler_.Yaw();
-          pid_pit_angle_.Reset();
-          pid_pit_omega_.Reset();
-          pid_yaw_angle_.Reset();
-          pid_yaw_omega_.Reset();
+          ResetPID();
           last_pit_omega_ = 0.0f;
           last_yaw_omega_ = 0.0f;
           target_yaw_dot_ = 0.0f;
@@ -798,13 +791,17 @@ enum class GimbalEvent : uint8_t {
           target_pit_dot_ = 0.0f;
           target_pit_ddot_ = 0.0f;
           break;
+
         case GimbalEvent::SET_MODE_FOLD:
-          pid_pit_angle_.Reset();
-          pid_pit_omega_.Reset();
-          pid_yaw_angle_.Reset();
-          pid_yaw_omega_.Reset();
-          pid_fold_angle_.Reset();
-          pid_fold_omega_.Reset();
+          target_pit_cmd_ = euler_.Pitch();
+          target_yaw_cmd_ = euler_.Yaw();
+          ResetPID();
+          last_pit_omega_ = 0.0f;
+          last_yaw_omega_ = 0.0f;
+          target_yaw_dot_ = 0.0f;
+          target_yaw_ddot_ = 0.0f;
+          target_pit_dot_ = 0.0f;
+          target_pit_ddot_ = 0.0f;
           fold_process = 0;
           break;
         default:
