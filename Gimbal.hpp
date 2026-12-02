@@ -264,13 +264,11 @@ class Gimbal
       if (euler_suber.Available())
       {
         gimbal->euler_ = euler_suber.GetData();
-        gimbal->euler_.Pitch() *= -1.0f;
         euler_suber.StartWaiting();
       }
       if (gyro_suber.Available())
       {
         gimbal->gyro_data_ = gyro_suber.GetData();
-        gimbal->gyro_data_.y() *= -1.0f;
         gyro_suber.StartWaiting();
       }
 
