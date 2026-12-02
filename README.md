@@ -107,8 +107,8 @@ Configuration parameters (`Param`; the PIDs are `LibXR::PID<float>::Param` with 
 | Topic | 方向 | 类型 | 说明 |
 | --- | --- | --- | --- |
 | `param.gimbal_cmd_topic_name`（默认 `gimbal_cmd`） | 订阅 | `CMD::GimbalCMD` | CMD 发布的云台命令 |
-| `param.euler_topic_name`（默认 `ahrs_euler`） | 订阅 | `LibXR::EulerAngle<float>` | 云台 IMU 姿态，pitch 取反后使用 |
-| `param.gyro_topic_name`（默认 `bmi088_gyro`） | 订阅 | `Eigen::Matrix<float, 3, 1>` | 云台 IMU 角速度，y 分量取反后使用 |
+| `param.euler_topic_name`（默认 `ahrs_euler`） | 订阅 | `LibXR::EulerAngle<float>` | 云台 IMU 姿态（FLU 欧拉角） |
+| `param.gyro_topic_name`（默认 `bmi088_gyro`） | 订阅 | `Eigen::Matrix<float, 3, 1>` | 云台 IMU 角速度（FLU 坐标系） |
 | `yawmotor_angle` | 发布 | `float` | yaw 电机 `abs_angle - yaw_zero`，单位 rad，供底盘跟随使用 |
 | `pitchmotor_angle` | 发布 | `float` | pitch 电机 `abs_angle - pit_zero`，单位 rad |
 
@@ -117,8 +117,8 @@ Configuration parameters (`Param`; the PIDs are `LibXR::PID<float>::Param` with 
 | Topic | Direction | Type | Meaning |
 | --- | --- | --- | --- |
 | `param.gimbal_cmd_topic_name` (default `gimbal_cmd`) | Subscribe | `CMD::GimbalCMD` | Gimbal command published by CMD |
-| `param.euler_topic_name` (default `ahrs_euler`) | Subscribe | `LibXR::EulerAngle<float>` | Gimbal IMU attitude, pitch is negated before use |
-| `param.gyro_topic_name` (default `bmi088_gyro`) | Subscribe | `Eigen::Matrix<float, 3, 1>` | Gimbal IMU angular velocity, the y component is negated before use |
+| `param.euler_topic_name` (default `ahrs_euler`) | Subscribe | `LibXR::EulerAngle<float>` | Gimbal IMU attitude (FLU Euler angles) |
+| `param.gyro_topic_name` (default `bmi088_gyro`) | Subscribe | `Eigen::Matrix<float, 3, 1>` | Gimbal IMU angular velocity (FLU frame) |
 | `yawmotor_angle` | Publish | `float` | Yaw motor `abs_angle - yaw_zero` in rad, used by the chassis follow |
 | `pitchmotor_angle` | Publish | `float` | Pitch motor `abs_angle - pit_zero` in rad |
 
