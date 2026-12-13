@@ -559,7 +559,7 @@ class Gimbal_LQR
   float pit_theta_ = 0.0f;
   float yaw_k_ = 0.0f;
   float yaw_base_tau_;
-  float yaw_base_omega_ = 0.0f;
+  float base_yaw_omega_ = 0.0f;
   YawEso yaw_eso_;
   float yaw_fc_;
   float yaw_fc_smooth_rate_;
@@ -664,13 +664,14 @@ class Gimbal_LQR
     const float YAW_FEEDBACK = yaw_lqr_.CalculateFeedback(YAW_ERROR, YAW_OMEGA_ERROR);
     const float INERTIA_FF = j_yaw_ * target_yaw_ddot_;
     const float FRICTION_RATE = target_yaw_dot_ + yaw_fc_error_gain_ * YAW_ERROR;
-    const float yaw_world_omega = gyro_data_.z() / std::max(std::cos(euler_.Pitch()), 0.2f);
-    const float yaw_base_omega = yaw_world_omega - motor_yaw_feedback_.omega;
-    if (yaw_base_tau_ > 0.0f && std::isfinite(yaw_base_omega))
+    const float IMU_YAW_OMEGA = gyro_data_.z() / std::max(std::cos(euler_.Pitch()), 0.2f);
+    const float BASE_YAW_OMEGA = IMU_YAW_OMEGA - motor_yaw_feedback_.omega;
+    if (yaw_base_tau_ > 0.0f && std::isfinite(BASE_YAW_OMEGA))
     {
-      yaw_base_omega_ += dt_ / (yaw_base_tau_ + dt_) * (yaw_base_omega - yaw_base_omega_);
+      base_yaw_omega_ += dt_ / (yaw_base_tau_ + dt_) * (BASE_YAW_OMEGA - base_yaw_omega_);
     }
-    const float DAMPING_FF = yaw_k_ * (FRICTION_RATE - yaw_base_omega_);
+    const float TARGET_YAW_JOINT_OMEGA = FRICTION_RATE - base_yaw_omega_;
+    const float DAMPING_FF = yaw_k_ * TARGET_YAW_JOINT_OMEGA;
     const float FRICTION_FF = YawCoulombTorque(FRICTION_RATE);
     yaw_output = YAW_FEEDBACK + INERTIA_FF + DAMPING_FF + FRICTION_FF;
   }

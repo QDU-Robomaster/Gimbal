@@ -459,7 +459,7 @@ class Gimbal
   float pit_theta_ = 0.0f;
   float yaw_k_ = 0.0f;
   float yaw_base_tau_;
-  float yaw_base_omega_ = 0.0f;
+  float base_yaw_omega_ = 0.0f;
   float target_yaw_dot_ = 0.0f;
   float target_yaw_ddot_ = 0.0f;
   float target_pit_dot_ = 0.0f;
@@ -560,13 +560,14 @@ class Gimbal
     float ff_yaw = JFeedforward(target_yaw_omega, last_yaw_omega_, dt_, j_yaw_) +
                    j_yaw_ * target_yaw_ddot_;
     float fb_yaw = pid_yaw_omega_.Calculate(target_yaw_omega, gyro_data_.z(), dt_);
-    const float yaw_world_omega = gyro_data_.z() / std::max(std::cos(euler_.Pitch()), 0.2f);
-    const float yaw_base_omega = yaw_world_omega - motor_yaw_feedback_.omega;
-    if (yaw_base_tau_ > 0.0f && std::isfinite(yaw_base_omega))
+    const float imu_yaw_omega = gyro_data_.z() / std::max(std::cos(euler_.Pitch()), 0.2f);
+    const float base_yaw_omega = imu_yaw_omega - motor_yaw_feedback_.omega;
+    if (yaw_base_tau_ > 0.0f && std::isfinite(base_yaw_omega))
     {
-      yaw_base_omega_ += dt_ / (yaw_base_tau_ + dt_) * (yaw_base_omega - yaw_base_omega_);
+      base_yaw_omega_ += dt_ / (yaw_base_tau_ + dt_) * (base_yaw_omega - base_yaw_omega_);
     }
-    const float damping_ff_yaw = yaw_k_ * (target_yaw_omega - yaw_base_omega_);
+    const float target_yaw_joint_omega = target_yaw_omega - base_yaw_omega_;
+    const float damping_ff_yaw = yaw_k_ * target_yaw_joint_omega;
     yaw_output = ff_yaw + fb_yaw + damping_ff_yaw;
     last_yaw_omega_ = target_yaw_omega;
   }
