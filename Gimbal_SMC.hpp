@@ -475,23 +475,23 @@ class Gimbal_SMC
     float fb_pit = pid_pit_omega_.Calculate(target_pit_omega, gyro_data_.y(), dt_);
     pit_output = ff_pit + fb_pit + gravity_ff_pit;
     last_pit_omega_ = target_pit_omega;
-    const float YAW_ERROR = target_yaw_angle - euler_.Yaw();
-    // YAW_ERROR is already wrapped. The acceleration feedforward is added below.
-    const float YAW_FEEDBACK =
-        yaw_eismc_.Calculate(YAW_ERROR, 0.0f, gyro_data_.z(), target_yaw_dot_, 0.0f, dt_);
-    const float INERTIA_FF = j_yaw_ * target_yaw_ddot_;
-    const float FRICTION_RATE = target_yaw_dot_ + yaw_fc_error_gain_ * YAW_ERROR;
-    const float IMU_YAW_OMEGA = gyro_data_.z() / std::max(std::cos(euler_.Pitch()), 0.2f);
-    const float BASE_YAW_OMEGA = IMU_YAW_OMEGA - motor_yaw_feedback_.omega;
-    if (yaw_base_tau_ > 0.0f && std::isfinite(BASE_YAW_OMEGA))
+    const float yaw_error = target_yaw_angle - euler_.Yaw();
+    // yaw_error is already wrapped. The acceleration feedforward is added below.
+    const float yaw_feedback =
+        yaw_eismc_.Calculate(yaw_error, 0.0f, gyro_data_.z(), target_yaw_dot_, 0.0f, dt_);
+    const float inertia_ff = j_yaw_ * target_yaw_ddot_;
+    const float friction_rate = target_yaw_dot_ + yaw_fc_error_gain_ * yaw_error;
+    if (yaw_base_tau_ > 0.0f)
     {
-      base_yaw_omega_ += dt_ / (yaw_base_tau_ + dt_) * (BASE_YAW_OMEGA - base_yaw_omega_);
+      const float imu_yaw_omega = gyro_data_.z() / std::max(std::cos(euler_.Pitch()), 0.2f);
+      const float base_yaw_omega = imu_yaw_omega - motor_yaw_feedback_.omega;
+      base_yaw_omega_ += dt_ / (yaw_base_tau_ + dt_) * (base_yaw_omega - base_yaw_omega_);
     }
-    const float TARGET_YAW_JOINT_OMEGA = FRICTION_RATE - base_yaw_omega_;
-    const float DAMPING_FF = yaw_k_ * TARGET_YAW_JOINT_OMEGA;
-    const float FRICTION_FF =
-        yaw_fc_ * std::tanh(FRICTION_RATE / yaw_fc_smooth_rate_);
-    yaw_output = YAW_FEEDBACK + INERTIA_FF + DAMPING_FF + FRICTION_FF;
+    const float target_yaw_joint_omega = friction_rate - base_yaw_omega_;
+    const float damping_ff = yaw_k_ * target_yaw_joint_omega;
+    const float friction_ff =
+        yaw_fc_ * std::tanh(friction_rate / yaw_fc_smooth_rate_);
+    yaw_output = yaw_feedback + inertia_ff + damping_ff + friction_ff;
   }
 
   /**

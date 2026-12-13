@@ -93,7 +93,7 @@ Gimbal(CMD& cmd,
 - `pit_lc`：pitch 质心距离（m，水平向上为正）乘以 pitch 质心重力（N），用于重力补偿，默认 0。
 - `pit_theta`：pitch 质心与重力轴线的夹角，单位 rad，默认 0。
 - `yaw_k`：yaw 粘滞阻尼系数，默认 0。
-- `yaw_base_tau`：底盘 yaw 角速度低通时间常数，默认 0.05 s。输入为 IMU 换算的 yaw 角速度减电机反馈角速度。设为 0 时直接用世界系 yaw 参考速度，换算沿用 [NeckGimbal](https://github.com/SCNU-Vanguard/NeckGimbal/blob/master/GimbalMbc.hpp)。
+- `yaw_base_tau`：底盘 yaw 角速度低通时间常数，默认 0.05 s。输入为 IMU 换算的 yaw 角速度减电机反馈角速度。设为 0 时直接用世界系 yaw 参考速度。
 - `j_pit`、`j_yaw`：pitch 与 yaw 的转动惯量，单位 kg·m²，用于前馈，默认 0。
 - `pit_zero`、`yaw_zero`：pitch 与 yaw 电机零点，单位 rad，默认 0。
 - `patrol_range`、`patrol_omega`：自动巡逻的 pitch 摆动幅度与角频率，默认 0。

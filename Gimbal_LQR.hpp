@@ -659,21 +659,21 @@ class Gimbal_LQR
     float fb_pit = pid_pit_omega_.Calculate(target_pit_omega, gyro_data_.y(), dt_);
     pit_output = ff_pit + fb_pit + gravity_ff_pit;
     last_pit_omega_ = target_pit_omega;
-    const float YAW_ERROR = target_yaw_angle - euler_.Yaw();
-    const float YAW_OMEGA_ERROR = target_yaw_dot_ - gyro_data_.z();
-    const float YAW_FEEDBACK = yaw_lqr_.CalculateFeedback(YAW_ERROR, YAW_OMEGA_ERROR);
-    const float INERTIA_FF = j_yaw_ * target_yaw_ddot_;
-    const float FRICTION_RATE = target_yaw_dot_ + yaw_fc_error_gain_ * YAW_ERROR;
-    const float IMU_YAW_OMEGA = gyro_data_.z() / std::max(std::cos(euler_.Pitch()), 0.2f);
-    const float BASE_YAW_OMEGA = IMU_YAW_OMEGA - motor_yaw_feedback_.omega;
-    if (yaw_base_tau_ > 0.0f && std::isfinite(BASE_YAW_OMEGA))
+    const float yaw_error = target_yaw_angle - euler_.Yaw();
+    const float yaw_omega_error = target_yaw_dot_ - gyro_data_.z();
+    const float yaw_feedback = yaw_lqr_.CalculateFeedback(yaw_error, yaw_omega_error);
+    const float inertia_ff = j_yaw_ * target_yaw_ddot_;
+    const float friction_rate = target_yaw_dot_ + yaw_fc_error_gain_ * yaw_error;
+    if (yaw_base_tau_ > 0.0f)
     {
-      base_yaw_omega_ += dt_ / (yaw_base_tau_ + dt_) * (BASE_YAW_OMEGA - base_yaw_omega_);
+      const float imu_yaw_omega = gyro_data_.z() / std::max(std::cos(euler_.Pitch()), 0.2f);
+      const float base_yaw_omega = imu_yaw_omega - motor_yaw_feedback_.omega;
+      base_yaw_omega_ += dt_ / (yaw_base_tau_ + dt_) * (base_yaw_omega - base_yaw_omega_);
     }
-    const float TARGET_YAW_JOINT_OMEGA = FRICTION_RATE - base_yaw_omega_;
-    const float DAMPING_FF = yaw_k_ * TARGET_YAW_JOINT_OMEGA;
-    const float FRICTION_FF = YawCoulombTorque(FRICTION_RATE);
-    yaw_output = YAW_FEEDBACK + INERTIA_FF + DAMPING_FF + FRICTION_FF;
+    const float target_yaw_joint_omega = friction_rate - base_yaw_omega_;
+    const float damping_ff = yaw_k_ * target_yaw_joint_omega;
+    const float friction_ff = YawCoulombTorque(friction_rate);
+    yaw_output = yaw_feedback + inertia_ff + damping_ff + friction_ff;
   }
 
   /**
