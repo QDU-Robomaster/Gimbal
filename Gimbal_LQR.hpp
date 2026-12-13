@@ -92,6 +92,7 @@ class Gimbal_LQR
     ///< Gain mapping yaw angle error to compensation angular velocity (1/s)
     YawEsoParam yaw_eso{};  ///< yaw 轴 LESO 配置
     ///< Yaw LESO configuration
+    float yaw_base_tau = 0.05f;  ///< 底盘 yaw 角速度低通时间常数 (s) / Base yaw-rate filter time constant (s).
   };
 
   /**
@@ -152,6 +153,7 @@ class Gimbal_LQR
         pit_lc_(param.pit_lc),
         pit_theta_(param.pit_theta),
         yaw_k_(param.yaw_k),
+        yaw_base_tau_(param.yaw_base_tau),
         yaw_eso_(param.yaw_eso),
         yaw_fc_(param.yaw_fc),
         yaw_fc_smooth_rate_(param.yaw_fc_smooth_rate),
@@ -208,9 +210,9 @@ class Gimbal_LQR
   };
 
   /**
-   * @brief 控制线程函数：订阅命令、姿态与角速度，每 2 ms 执行一轮 Update、ParseCMD 与 Control。
+   * @brief 控制线程函数：订阅命令、姿态与角速度，每 1 ms 执行一轮 Update、ParseCMD 与 Control。
    *        Control thread function: subscribes to the command, attitude and angular
-   *        velocity Topics and runs Update, ParseCMD and Control every 2 ms.
+   *        velocity Topics and runs Update, ParseCMD and Control every 1 ms.
    *
    * @param gimbal Gimbal_LQR 实例指针。
    *               Pointer to the Gimbal_LQR instance.
@@ -226,6 +228,7 @@ class Gimbal_LQR
     euler_suber.StartWaiting();
     gyro_suber.StartWaiting();
 
+    auto last_wake = LibXR::Timebase::GetMilliseconds();
     gimbal->last_online_time_ = LibXR::Timebase::GetMicroseconds();
 
     while (true)
@@ -251,7 +254,7 @@ class Gimbal_LQR
       gimbal->Update();
       gimbal->ParseCMD();
       gimbal->Control();
-      LibXR::Thread::Sleep(2);
+      LibXR::Thread::SleepUntil(last_wake, 1);
     }
   };
 
@@ -555,6 +558,8 @@ class Gimbal_LQR
   float pit_lc_ = 0.0f;
   float pit_theta_ = 0.0f;
   float yaw_k_ = 0.0f;
+  float yaw_base_tau_;
+  float base_yaw_omega_ = 0.0f;
   YawEso yaw_eso_;
   float yaw_fc_;
   float yaw_fc_smooth_rate_;
@@ -654,14 +659,21 @@ class Gimbal_LQR
     float fb_pit = pid_pit_omega_.Calculate(target_pit_omega, gyro_data_.y(), dt_);
     pit_output = ff_pit + fb_pit + gravity_ff_pit;
     last_pit_omega_ = target_pit_omega;
-    const float YAW_ERROR = target_yaw_angle - euler_.Yaw();
-    const float YAW_OMEGA_ERROR = target_yaw_dot_ - gyro_data_.z();
-    const float YAW_FEEDBACK = yaw_lqr_.CalculateFeedback(YAW_ERROR, YAW_OMEGA_ERROR);
-    const float INERTIA_FF = j_yaw_ * target_yaw_ddot_;
-    const float DAMPING_FF = yaw_k_ * motor_yaw_feedback_.omega;
-    const float FRICTION_RATE = target_yaw_dot_ + yaw_fc_error_gain_ * YAW_ERROR;
-    const float FRICTION_FF = YawCoulombTorque(FRICTION_RATE);
-    yaw_output = YAW_FEEDBACK + INERTIA_FF + DAMPING_FF + FRICTION_FF;
+    const float yaw_error = target_yaw_angle - euler_.Yaw();
+    const float yaw_omega_error = target_yaw_dot_ - gyro_data_.z();
+    const float yaw_feedback = yaw_lqr_.CalculateFeedback(yaw_error, yaw_omega_error);
+    const float inertia_ff = j_yaw_ * target_yaw_ddot_;
+    const float friction_rate = target_yaw_dot_ + yaw_fc_error_gain_ * yaw_error;
+    if (yaw_base_tau_ > 0.0f)
+    {
+      const float imu_yaw_omega = gyro_data_.z() / std::max(std::cos(euler_.Pitch()), 0.2f);
+      const float base_yaw_omega = imu_yaw_omega - motor_yaw_feedback_.omega;
+      base_yaw_omega_ += dt_ / (yaw_base_tau_ + dt_) * (base_yaw_omega - base_yaw_omega_);
+    }
+    const float target_yaw_joint_omega = friction_rate - base_yaw_omega_;
+    const float damping_ff = yaw_k_ * target_yaw_joint_omega;
+    const float friction_ff = YawCoulombTorque(friction_rate);
+    yaw_output = yaw_feedback + inertia_ff + damping_ff + friction_ff;
   }
 
   /**
