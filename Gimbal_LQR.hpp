@@ -664,23 +664,13 @@ class Gimbal_LQR
     const float YAW_FEEDBACK = yaw_lqr_.CalculateFeedback(YAW_ERROR, YAW_OMEGA_ERROR);
     const float INERTIA_FF = j_yaw_ * target_yaw_ddot_;
     const float FRICTION_RATE = target_yaw_dot_ + yaw_fc_error_gain_ * YAW_ERROR;
-    float damping_ff = 0.0f;
-    if (yaw_k_ != 0.0f)
+    const float yaw_world = gyro_data_.z() / std::max(std::cos(euler_.Pitch()), 0.2f);
+    const float base_rate = yaw_world - motor_yaw_feedback_.omega;
+    if (yaw_base_tau_ > 0.0f && dt_ > 0.0f && std::isfinite(base_rate))
     {
-      if (yaw_base_tau_ > 0.0f && dt_ > 0.0f && std::isfinite(dt_))
-      {
-        // ZYX yaw rate assuming small roll, as in NeckGimbal.
-        constexpr float MIN_COS_PITCH = 0.2f;
-        const float yaw_world = gyro_data_.z() /
-                                std::max(std::cos(euler_.Pitch()), MIN_COS_PITCH);
-        const float base_rate = yaw_world - motor_yaw_feedback_.omega;
-        if (std::isfinite(base_rate))
-        {
-          yaw_base_omega_ += dt_ / (yaw_base_tau_ + dt_) * (base_rate - yaw_base_omega_);
-        }
-      }
-      damping_ff = yaw_k_ * (FRICTION_RATE - yaw_base_omega_);
+      yaw_base_omega_ += dt_ / (yaw_base_tau_ + dt_) * (base_rate - yaw_base_omega_);
     }
+    const float damping_ff = yaw_k_ * (FRICTION_RATE - yaw_base_omega_);
     const float FRICTION_FF = YawCoulombTorque(FRICTION_RATE);
     yaw_output = YAW_FEEDBACK + INERTIA_FF + damping_ff + FRICTION_FF;
   }
