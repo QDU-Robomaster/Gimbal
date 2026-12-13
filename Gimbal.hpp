@@ -13,12 +13,13 @@ depends:
 === END MANIFEST === */
 // clang-format on
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
 #include "CMD.hpp"
 #include "Motor.hpp"
-#include "YawDampingFeedforward.hpp"
 #include "Referee.hpp"
 #include "cycle_value.hpp"
 #include "event.hpp"
@@ -185,7 +186,8 @@ class Gimbal
         pit_min_angle_(param.pit_min_angle),
         pit_lc_(param.pit_lc),
         pit_theta_(param.pit_theta),
-        yaw_damping_(param.yaw_k, param.yaw_base_tau),
+        yaw_k_(param.yaw_k),
+        yaw_base_tau_(param.yaw_base_tau),
         j_pit_(param.j_pit),
         j_yaw_(param.j_yaw),
         pit_zero_(param.pit_zero),
@@ -455,7 +457,9 @@ class Gimbal
   float pit_min_angle_ = 0.0f;
   float pit_lc_ = 0.0f;
   float pit_theta_ = 0.0f;
-  YawDampingFeedforward yaw_damping_;
+  float yaw_k_ = 0.0f;
+  float yaw_base_tau_;
+  float yaw_base_omega_ = 0.0f;
   float target_yaw_dot_ = 0.0f;
   float target_yaw_ddot_ = 0.0f;
   float target_pit_dot_ = 0.0f;
@@ -556,8 +560,23 @@ class Gimbal
     float ff_yaw = JFeedforward(target_yaw_omega, last_yaw_omega_, dt_, j_yaw_) +
                    j_yaw_ * target_yaw_ddot_;
     float fb_yaw = pid_yaw_omega_.Calculate(target_yaw_omega, gyro_data_.z(), dt_);
-    const float damping_ff = yaw_damping_.Calculate(
-        target_yaw_omega, euler_.Pitch(), gyro_data_.z(), motor_yaw_feedback_.omega, dt_);
+    float damping_ff = 0.0f;
+    if (yaw_k_ != 0.0f)
+    {
+      if (yaw_base_tau_ > 0.0f && dt_ > 0.0f && std::isfinite(dt_))
+      {
+        // ZYX yaw rate assuming small roll, as in NeckGimbal.
+        constexpr float MIN_COS_PITCH = 0.2f;
+        const float yaw_world = gyro_data_.z() /
+                                std::max(std::cos(euler_.Pitch()), MIN_COS_PITCH);
+        const float base_rate = yaw_world - motor_yaw_feedback_.omega;
+        if (std::isfinite(base_rate))
+        {
+          yaw_base_omega_ += dt_ / (yaw_base_tau_ + dt_) * (base_rate - yaw_base_omega_);
+        }
+      }
+      damping_ff = yaw_k_ * (target_yaw_omega - yaw_base_omega_);
+    }
     yaw_output = ff_yaw + fb_yaw + damping_ff;
     last_yaw_omega_ = target_yaw_omega;
   }
