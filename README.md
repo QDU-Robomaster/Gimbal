@@ -28,17 +28,17 @@ Select and instantiate one controller in the C++ application. The existing xrobo
 
 ## 1. 模块作用 / Purpose
 
-构造时，Gimbal 创建线程 `GimbalThread`（栈深 `param.task_stack_depth`，优先级 `param.thread_priority`）。线程订阅云台命令、姿态欧拉角和角速度三个 Topic，每轮依次刷新电机反馈、解析命令、计算并下发输出，然后休眠 2 ms。
+构造时，Gimbal 创建线程 `GimbalThread`（栈深 `param.task_stack_depth`，优先级 `param.thread_priority`）。线程订阅云台命令、姿态欧拉角和角速度三个 Topic，每轮依次刷新电机反馈、解析命令、计算并下发输出，线程按 1 ms 节拍唤醒。
 
-控制以 IMU 欧拉角为角度反馈、IMU 角速度为角速度反馈，两轴各有一组角度环与角速度环。pitch 输出由转动惯量前馈（`j_pit`）、角速度环和重力补偿 `-pit_lc · sin(pitch + pit_theta)` 组成；yaw 输出由转动惯量前馈（`j_yaw`）、角速度环和阻尼项 `yaw_k · yaw 电机角速度` 组成。两轴输出均以力矩模式下发给电机。
+控制以 IMU 欧拉角为角度反馈、IMU 角速度为角速度反馈，两轴各有一组角度环与角速度环。pitch 输出由转动惯量前馈（`j_pit`）、角速度环和重力补偿 `-pit_lc · sin(pitch + pit_theta)` 组成；yaw 输出由转动惯量前馈（`j_yaw`）、角速度环和粘滞摩擦前馈 `yaw_k · (yaw 参考角速度 − 底盘 yaw 角速度估计)` 组成。两轴输出均以力矩模式下发给电机。
 
 每轮刷新反馈后，Gimbal 发布 yaw 与 pitch 电机相对零点的角度（见第 4 节 Topic）。
 
 pitch 的机械限位由 `pit_max_angle` 与 `pit_min_angle` 给出，二者是 pitch 电机 `abs_angle` 的上下限，均为 0 时不限位。Gimbal 把限位换算为欧拉角范围并限制 pitch 目标，`reverse_flag` 给出电机角与欧拉角的方向关系。
 
-Upon construction, Gimbal creates the thread `GimbalThread` (stack depth `param.task_stack_depth`, priority `param.thread_priority`). The thread subscribes to the gimbal command, attitude Euler angle and angular velocity Topics. Each iteration refreshes the motor feedback, parses the command, computes and sends the outputs, and then sleeps for 2 ms.
+Upon construction, Gimbal creates the thread `GimbalThread` (stack depth `param.task_stack_depth`, priority `param.thread_priority`). The thread subscribes to the gimbal command, attitude Euler angle and angular velocity Topics. Each iteration refreshes the motor feedback, parses the command, computes and sends the outputs, on a 1 ms periodic schedule.
 
-The control uses the IMU Euler angles as angle feedback and the IMU angular velocity as angular-velocity feedback, with one angle loop and one angular-velocity loop per axis. The pitch output consists of the moment-of-inertia feedforward (`j_pit`), the angular-velocity loop and the gravity compensation `-pit_lc · sin(pitch + pit_theta)`. The yaw output consists of the moment-of-inertia feedforward (`j_yaw`), the angular-velocity loop and the damping term `yaw_k · yaw motor angular velocity`. Both outputs are sent to the motors in torque mode.
+The control uses the IMU Euler angles as angle feedback and the IMU angular velocity as angular-velocity feedback, with one angle loop and one angular-velocity loop per axis. The pitch output consists of the moment-of-inertia feedforward (`j_pit`), the angular-velocity loop and the gravity compensation `-pit_lc · sin(pitch + pit_theta)`. The yaw output consists of the moment-of-inertia feedforward (`j_yaw`), the angular-velocity loop and the viscous friction feedforward `yaw_k · (yaw reference rate − estimated base yaw rate)`. Both outputs are sent to the motors in torque mode.
 
 After each feedback refresh, Gimbal publishes the yaw and pitch motor angles relative to their zero points (see Topic in section 4).
 
@@ -92,7 +92,8 @@ Gimbal(CMD& cmd,
 - `pit_max_angle`、`pit_min_angle`：pitch 电机角度上下限，单位 rad，默认 0（不限位）。
 - `pit_lc`：pitch 质心距离（m，水平向上为正）乘以 pitch 质心重力（N），用于重力补偿，默认 0。
 - `pit_theta`：pitch 质心与重力轴线的夹角，单位 rad，默认 0。
-- `yaw_k`：yaw 阻尼系数，默认 0。
+- `yaw_k`：yaw 粘滞阻尼系数，默认 0。
+- `yaw_base_tau`：底盘 yaw 角速度低通时间常数，默认 0.05 s。输入为 IMU 换算的 yaw 角速度减电机反馈角速度。设为 0 时直接用世界系 yaw 参考速度，换算沿用 [NeckGimbal](https://github.com/SCNU-Vanguard/NeckGimbal/blob/master/GimbalMbc.hpp)。
 - `j_pit`、`j_yaw`：pitch 与 yaw 的转动惯量，单位 kg·m²，用于前馈，默认 0。
 - `pit_zero`、`yaw_zero`：pitch 与 yaw 电机零点，单位 rad，默认 0。
 - `patrol_range`、`patrol_omega`：自动巡逻的 pitch 摆动幅度与角频率，默认 0。
@@ -116,7 +117,8 @@ Configuration parameters (`Param`; the PIDs are `LibXR::PID<float>::Param` with 
 - `pit_max_angle`, `pit_min_angle`: upper and lower bounds of the pitch motor angle in rad, default 0 (limiting disabled).
 - `pit_lc`: pitch center-of-mass distance (m, positive upward from the horizontal) multiplied by the pitch center-of-mass weight (N), used for gravity compensation, default 0.
 - `pit_theta`: angle between the pitch center of mass and the gravity axis in rad, default 0.
-- `yaw_k`: yaw damping coefficient, default 0.
+- `yaw_k`: yaw viscous damping coefficient, default 0.
+- `yaw_base_tau`: base yaw-rate low-pass time constant, default 0.05 s. Zero uses the world-frame reference directly.
 - `j_pit`, `j_yaw`: pitch and yaw moments of inertia in kg·m², used for feedforward, default 0.
 - `pit_zero`, `yaw_zero`: pitch and yaw motor zero points in rad, default 0.
 - `patrol_range`, `patrol_omega`: pitch oscillation amplitude and angular frequency of the automatic patrol, default 0.

@@ -18,6 +18,7 @@ depends:
 
 #include "CMD.hpp"
 #include "Motor.hpp"
+#include "YawDampingFeedforward.hpp"
 #include "Referee.hpp"
 #include "cycle_value.hpp"
 #include "event.hpp"
@@ -83,8 +84,8 @@ class Gimbal
     ///< weight (N)
     float pit_theta;  ///< pitch 质心与重力轴线夹角 (rad)
     ///< Angle between the pitch center of mass and the gravity axis (rad)
-    float yaw_k;  ///< yaw 阻尼系数，乘以 yaw 电机角速度
-    ///< Yaw damping coefficient, multiplies the yaw motor angular velocity
+    float yaw_k;  ///< yaw 粘滞阻尼系数 (N·m·s/rad)
+    ///< Yaw viscous damping coefficient (N·m·s/rad)
     float j_pit;  ///< pitch 转动惯量 (kg·m^2)
     ///< Pitch moment of inertia (kg·m^2)
     float j_yaw;  ///< yaw 转动惯量 (kg·m^2)
@@ -107,6 +108,8 @@ class Gimbal
     ///< Name of the subscribed gimbal angular velocity Topic
     const char* gimbal_cmd_topic_name;  ///< 订阅的云台控制命令 Topic 名称
     ///< Name of the subscribed gimbal command Topic
+    float yaw_base_tau = 0.05f;  ///< 底盘 yaw 角速度低通时间常数 (s)，0 时用世界系参考速度。
+    ///< Base yaw-rate low-pass time constant (s). Zero uses the world-rate reference.
   };
 
   /**
@@ -169,7 +172,8 @@ class Gimbal
                                .thread_priority = LibXR::Thread::Priority::MEDIUM,
                                .euler_topic_name = "ahrs_euler",
                                .gyro_topic_name = "bmi088_gyro",
-                               .gimbal_cmd_topic_name = "gimbal_cmd"})
+                               .gimbal_cmd_topic_name = "gimbal_cmd",
+                               .yaw_base_tau = 0.05f})
       : cmd_(cmd),
         pid_yaw_angle_(param.pid_yaw_angle),
         pid_yaw_omega_(param.pid_yaw_omega),
@@ -181,7 +185,7 @@ class Gimbal
         pit_min_angle_(param.pit_min_angle),
         pit_lc_(param.pit_lc),
         pit_theta_(param.pit_theta),
-        yaw_k_(param.yaw_k),
+        yaw_damping_(param.yaw_k, param.yaw_base_tau),
         j_pit_(param.j_pit),
         j_yaw_(param.j_yaw),
         pit_zero_(param.pit_zero),
@@ -234,9 +238,9 @@ class Gimbal
   };
 
   /**
-   * @brief 控制线程函数：订阅命令、姿态与角速度，每 2 ms 执行一轮 Update、ParseCMD 与 Control。
+   * @brief 控制线程函数：订阅命令、姿态与角速度，每 1 ms 执行一轮 Update、ParseCMD 与 Control。
    *        Control thread function: subscribes to the command, attitude and angular
-   *        velocity Topics and runs Update, ParseCMD and Control every 2 ms.
+   *        velocity Topics and runs Update, ParseCMD and Control every 1 ms.
    *
    * @param gimbal Gimbal 实例指针。
    *               Pointer to the Gimbal instance.
@@ -252,6 +256,7 @@ class Gimbal
     euler_suber.StartWaiting();
     gyro_suber.StartWaiting();
 
+    auto last_wake = LibXR::Timebase::GetMilliseconds();
     gimbal->last_online_time_ = LibXR::Timebase::GetMicroseconds();
 
     while (true)
@@ -275,7 +280,7 @@ class Gimbal
       gimbal->Update();
       gimbal->ParseCMD();
       gimbal->Control();
-      LibXR::Thread::Sleep(2);
+      LibXR::Thread::SleepUntil(last_wake, 1);
     }
   };
 
@@ -450,7 +455,7 @@ class Gimbal
   float pit_min_angle_ = 0.0f;
   float pit_lc_ = 0.0f;
   float pit_theta_ = 0.0f;
-  float yaw_k_ = 0.0f;
+  YawDampingFeedforward yaw_damping_;
   float target_yaw_dot_ = 0.0f;
   float target_yaw_ddot_ = 0.0f;
   float target_pit_dot_ = 0.0f;
@@ -551,7 +556,9 @@ class Gimbal
     float ff_yaw = JFeedforward(target_yaw_omega, last_yaw_omega_, dt_, j_yaw_) +
                    j_yaw_ * target_yaw_ddot_;
     float fb_yaw = pid_yaw_omega_.Calculate(target_yaw_omega, gyro_data_.z(), dt_);
-    yaw_output = ff_yaw + fb_yaw + motor_yaw_feedback_.omega * this->yaw_k_;
+    const float damping_ff = yaw_damping_.Calculate(
+        target_yaw_omega, euler_.Pitch(), gyro_data_.z(), motor_yaw_feedback_.omega, dt_);
+    yaw_output = ff_yaw + fb_yaw + damping_ff;
     last_yaw_omega_ = target_yaw_omega;
   }
 

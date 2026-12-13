@@ -8,6 +8,7 @@
 #include "CMD.hpp"
 #include "EISMC.hpp"
 #include "Motor.hpp"
+#include "YawDampingFeedforward.hpp"
 #include "cycle_value.hpp"
 #include "event.hpp"
 #include "libxr_def.hpp"
@@ -62,6 +63,7 @@ class Gimbal_SMC
     float yaw_fc = 0.0f;               // Coulomb friction torque (N m).
     float yaw_fc_smooth_rate = 0.03f;   // tanh transition width (rad/s).
     float yaw_fc_error_gain = 3.0f;     // Converts yaw angle error into a rate (1/s).
+    float yaw_base_tau = 0.05f;  ///< 底盘 yaw 角速度低通时间常数 (s) / Base yaw-rate filter time constant (s).
   };
 
   struct Gains
@@ -97,7 +99,7 @@ class Gimbal_SMC
         pit_min_angle_(param.pit_min_angle),
         pit_lc_(param.pit_lc),
         pit_theta_(param.pit_theta),
-        yaw_k_(param.yaw_k),
+        yaw_damping_(param.yaw_k, param.yaw_base_tau),
         yaw_fc_(param.yaw_fc),
         yaw_fc_smooth_rate_(param.yaw_fc_smooth_rate),
         yaw_fc_error_gain_(param.yaw_fc_error_gain),
@@ -153,9 +155,9 @@ class Gimbal_SMC
   };
 
   /**
-   * @brief 控制线程函数：订阅命令、姿态与角速度，每 2 ms 执行一轮 Update、ParseCMD 与 Control。
+   * @brief 控制线程函数：订阅命令、姿态与角速度，每 1 ms 执行一轮 Update、ParseCMD 与 Control。
    *        Control thread function: subscribes to the command, attitude and angular
-   *        velocity Topics and runs Update, ParseCMD and Control every 2 ms.
+   *        velocity Topics and runs Update, ParseCMD and Control every 1 ms.
    *
    * @param gimbal Gimbal_SMC 实例指针。
    *               Pointer to the Gimbal_SMC instance.
@@ -171,6 +173,7 @@ class Gimbal_SMC
     euler_suber.StartWaiting();
     gyro_suber.StartWaiting();
 
+    auto last_wake = LibXR::Timebase::GetMilliseconds();
     gimbal->last_online_time_ = LibXR::Timebase::GetMicroseconds();
 
     while (true)
@@ -196,7 +199,7 @@ class Gimbal_SMC
       gimbal->Update();
       gimbal->ParseCMD();
       gimbal->Control();
-      LibXR::Thread::Sleep(2);
+      LibXR::Thread::SleepUntil(last_wake, 1);
     }
   };
 
@@ -373,7 +376,7 @@ class Gimbal_SMC
   float pit_min_angle_ = 0.0f;
   float pit_lc_ = 0.0f;
   float pit_theta_ = 0.0f;
-  float yaw_k_ = 0.0f;
+  YawDampingFeedforward yaw_damping_;
   float yaw_fc_ = 0.0f;
   float yaw_fc_smooth_rate_ = 0.03f;
   float yaw_fc_error_gain_ = 3.0f;
@@ -475,8 +478,9 @@ class Gimbal_SMC
     const float YAW_FEEDBACK =
         yaw_eismc_.Calculate(YAW_ERROR, 0.0f, gyro_data_.z(), target_yaw_dot_, 0.0f, dt_);
     const float INERTIA_FF = j_yaw_ * target_yaw_ddot_;
-    const float DAMPING_FF = yaw_k_ * motor_yaw_feedback_.omega;
     const float FRICTION_RATE = target_yaw_dot_ + yaw_fc_error_gain_ * YAW_ERROR;
+    const float DAMPING_FF = yaw_damping_.Calculate(
+        FRICTION_RATE, euler_.Pitch(), gyro_data_.z(), motor_yaw_feedback_.omega, dt_);
     const float FRICTION_FF =
         yaw_fc_ * std::tanh(FRICTION_RATE / yaw_fc_smooth_rate_);
     yaw_output = YAW_FEEDBACK + INERTIA_FF + DAMPING_FF + FRICTION_FF;

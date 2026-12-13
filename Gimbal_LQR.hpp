@@ -7,6 +7,7 @@
 
 #include "CMD.hpp"
 #include "Motor.hpp"
+#include "YawDampingFeedforward.hpp"
 #include "cycle_value.hpp"
 #include "event.hpp"
 #include "libxr_def.hpp"
@@ -92,6 +93,7 @@ class Gimbal_LQR
     ///< Gain mapping yaw angle error to compensation angular velocity (1/s)
     YawEsoParam yaw_eso{};  ///< yaw 轴 LESO 配置
     ///< Yaw LESO configuration
+    float yaw_base_tau = 0.05f;  ///< 底盘 yaw 角速度低通时间常数 (s) / Base yaw-rate filter time constant (s).
   };
 
   /**
@@ -151,7 +153,7 @@ class Gimbal_LQR
         pit_min_angle_(param.pit_min_angle),
         pit_lc_(param.pit_lc),
         pit_theta_(param.pit_theta),
-        yaw_k_(param.yaw_k),
+        yaw_damping_(param.yaw_k, param.yaw_base_tau),
         yaw_eso_(param.yaw_eso),
         yaw_fc_(param.yaw_fc),
         yaw_fc_smooth_rate_(param.yaw_fc_smooth_rate),
@@ -208,9 +210,9 @@ class Gimbal_LQR
   };
 
   /**
-   * @brief 控制线程函数：订阅命令、姿态与角速度，每 2 ms 执行一轮 Update、ParseCMD 与 Control。
+   * @brief 控制线程函数：订阅命令、姿态与角速度，每 1 ms 执行一轮 Update、ParseCMD 与 Control。
    *        Control thread function: subscribes to the command, attitude and angular
-   *        velocity Topics and runs Update, ParseCMD and Control every 2 ms.
+   *        velocity Topics and runs Update, ParseCMD and Control every 1 ms.
    *
    * @param gimbal Gimbal_LQR 实例指针。
    *               Pointer to the Gimbal_LQR instance.
@@ -226,6 +228,7 @@ class Gimbal_LQR
     euler_suber.StartWaiting();
     gyro_suber.StartWaiting();
 
+    auto last_wake = LibXR::Timebase::GetMilliseconds();
     gimbal->last_online_time_ = LibXR::Timebase::GetMicroseconds();
 
     while (true)
@@ -251,7 +254,7 @@ class Gimbal_LQR
       gimbal->Update();
       gimbal->ParseCMD();
       gimbal->Control();
-      LibXR::Thread::Sleep(2);
+      LibXR::Thread::SleepUntil(last_wake, 1);
     }
   };
 
@@ -554,7 +557,7 @@ class Gimbal_LQR
   float pit_min_angle_ = 0.0f;
   float pit_lc_ = 0.0f;
   float pit_theta_ = 0.0f;
-  float yaw_k_ = 0.0f;
+  YawDampingFeedforward yaw_damping_;
   YawEso yaw_eso_;
   float yaw_fc_;
   float yaw_fc_smooth_rate_;
@@ -658,8 +661,9 @@ class Gimbal_LQR
     const float YAW_OMEGA_ERROR = target_yaw_dot_ - gyro_data_.z();
     const float YAW_FEEDBACK = yaw_lqr_.CalculateFeedback(YAW_ERROR, YAW_OMEGA_ERROR);
     const float INERTIA_FF = j_yaw_ * target_yaw_ddot_;
-    const float DAMPING_FF = yaw_k_ * motor_yaw_feedback_.omega;
     const float FRICTION_RATE = target_yaw_dot_ + yaw_fc_error_gain_ * YAW_ERROR;
+    const float DAMPING_FF = yaw_damping_.Calculate(
+        FRICTION_RATE, euler_.Pitch(), gyro_data_.z(), motor_yaw_feedback_.omega, dt_);
     const float FRICTION_FF = YawCoulombTorque(FRICTION_RATE);
     yaw_output = YAW_FEEDBACK + INERTIA_FF + DAMPING_FF + FRICTION_FF;
   }
