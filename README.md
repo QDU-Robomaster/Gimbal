@@ -1,6 +1,40 @@
 # Gimbal
 
-云台控制模块：pitch / yaw 两轴的角度环与角速度环闭环控制 / Gimbal control Module with cascaded angle and angular-velocity loops on the pitch and yaw axes
+云台控制模块，提供串级 PID、单轴 LQR 和 EISMC 三种 yaw 控制版本。三种版本的 pitch 均使用串级 PID。
+
+Gimbal control module with three yaw controllers: cascaded PID, single-axis LQR, and EISMC. All three use cascaded PID on pitch.
+
+## 控制器选择 / Controller variants
+
+| 头文件 / Header | yaw 控制与配置 / Yaw control and configuration |
+| --- | --- |
+| [Gimbal_PID.hpp](Gimbal_PID.hpp) | 串级 PID。用 `yaw_fc` 配置库仑摩擦补偿幅值。 / Cascaded PID with Coulomb friction compensation configured through `yaw_fc`. |
+| [Gimbal_LQR.hpp](Gimbal_LQR.hpp) | 单轴 LQR。将 MATLAB 算出的 `K(1)`、`K(2)` 分别填入 `k_theta`、`k_omega`，可通过 `yaw_eso` 启用 LESO。 / Single-axis LQR with MATLAB gains `K(1)` and `K(2)` mapped to `k_theta` and `k_omega`, and optional LESO through `yaw_eso`. |
+| [Gimbal_SMC.hpp](Gimbal_SMC.hpp) | 使用 SMC 库的 EISMC。调用工程需提供 `EISMC.hpp` 及其对应的 LibXR 应用框架。 / EISMC from the SMC library. The application supplies `EISMC.hpp` and its compatible LibXR application framework. |
+
+在 C++ 工程中选择并实例化一个控制器。现有 xrobot 配置 `QDU-Robomaster/Gimbal` 继续使用 [Gimbal.hpp](Gimbal.hpp)，以下各节描述这个默认入口。
+
+Select and instantiate one controller in the C++ application. The existing xrobot module `QDU-Robomaster/Gimbal` uses [Gimbal.hpp](Gimbal.hpp), which is documented in the sections below.
+
+在 wheel_leg 工程中，可用 [GimbalSelector.hpp](GimbalSelector.hpp) 一次保存三套参数。把 PID 参数填到 `GimbalControllerParams::pid`，把 LQR 配置和增益填到 `lqr`、`lqr_gains`，把滑模配置和增益填到 `smc`、`smc_gains`。公共的 Pitch、电机零点、限位及 Topic 配置按对应控制器填写。
+
+```cpp
+constexpr auto YAW_ALGORITHM = GimbalYawAlgorithm::PID;
+static GimbalSelector<YAW_ALGORITHM> gimbal(
+    cmd, motor_pit, motor_yaw, referee, controller_params);
+```
+
+改 `YAW_ALGORITHM` 为 `PID`、`LQR` 或 `EISMC`，再重新编译。选择器只构造所选控制器，并通过 `GetEvent()` 暴露该控制器的模式事件。做 SysID 辨识时，用独立的辨识配置把电机交给 SysID。
+
+### 参数辨识 / Parameter identification
+
+在实际装配的云台上用 [SysID](https://github.com/QDU-Robomaster/SysID) 辨识等效转动惯量 `J`、粘性阻尼 `B` 和库仑摩擦 `Fc`，复测后再用于建模和补偿。Use [SysID](https://github.com/QDU-Robomaster/SysID) to identify and validate the effective inertia `J`, viscous damping `B`, and Coulomb friction `Fc` of the assembled gimbal.
+
+- `J` (kg·m²) 填入 `j_yaw`，用于惯量前馈、LQR 版的 LESO 和 SMC 版的 EISMC 模型。 / Set `j_yaw` to the identified inertia for feedforward and for the LESO or EISMC model when used.
+- 用辨识的 `J`、`B` (N·m·s/rad) 替换 [MATLAB 单轴 LQR 脚本](tools/design_single_lqr.m) 中的 `J`、`b`。按实际控制周期 `Ts` 和选定的 `Q`、`R` 求出 `K`，填入 `Gimbal_LQR::Gains`。 / Replace the example `J` and `b` in the [MATLAB design script](tools/design_single_lqr.m) with the identified values. Compute `K` for the actual sample period `Ts` and chosen `Q` and `R`, then set `Gimbal_LQR::Gains`.
+- `Fc` (N·m) 可作为 `yaw_fc` 的初值，经实机复测后确认。 / Use the identified Coulomb friction as a starting value for `yaw_fc` and verify it on the hardware.
+
+单轴 LQR 的增益接口和验证方法见[调参文档](docs/single_lqr.md)。See the [single-axis LQR guide](docs/single_lqr.md) for the gain interface and validation.
 
 ## 1. 模块作用 / Purpose
 
@@ -214,3 +248,20 @@ Dependencies:
 - LibXR.
 
 Hardware: pitch and yaw motors implementing the `Motor` interface, and a gimbal IMU with attitude estimation that publishes the Euler angle and angular velocity Topics.
+
+## 7. 与 SysID 共存 / Coexistence with SysID
+
+先实例化 `gimbal`，再实例化 `g_sysid`，在 SysID 的 `args` 中传入
+`control: gimbal.GetYawIdentificationControl()`。`command_=0` 时 Gimbal 正常运行；
+`command_=1/2` 时仅借出 yaw 电机，Gimbal 继续更新 Euler、gyro 并控制 pitch。
+辨识正常结束、手动停止或故障退出后，先松开电机再交回；yaw 目标与 PID 按当前姿态重置。
+辨识期间 Gimbal 的 yaw 电机反馈缓存不刷新，观察 `g_sysid` 或电机实例的反馈。
+该回调不要求 Gimbal 包含 SysID 头文件，未连接回调时不改变原有控制入口。
+
+Instantiate `gimbal` before `g_sysid`, and pass
+`control: gimbal.GetYawIdentificationControl()` in SysID's `args`.
+Only the yaw motor is lent during identification. Euler/gyro subscriptions and pitch
+control continue. On completion, stop or fault, SysID relaxes the motor before returning
+it; Gimbal resets the yaw target and PID to the current attitude. During the run,
+observe yaw motor feedback through SysID or the motor instance, rather than Gimbal's
+paused yaw feedback cache. Gimbal does not depend on SysID headers.

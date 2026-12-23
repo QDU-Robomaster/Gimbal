@@ -8,47 +8,32 @@ depends:
   ref: same-or-dev
 - id: QDU-Robomaster/Motor
   ref: same-or-dev
-- id: QDU-Robomaster/Referee
-  ref: same-or-dev
 === END MANIFEST === */
 // clang-format on
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
 #include "CMD.hpp"
+#include "EISMC.hpp"
 #include "Motor.hpp"
-#include "Referee.hpp"
+#include "YawEso.hpp"
 #include "cycle_value.hpp"
 #include "event.hpp"
 #include "libxr_def.hpp"
 #include "libxr_time.hpp"
+#include "mutex.hpp"
 #include "pid.hpp"
 #include "thread.hpp"
 #include "timebase.hpp"
 #include "transform.hpp"
 
-#define UI_GIMBAL_LAYER 3
+#include "GimbalEvent.hpp"
+#include "GimbalMbcIdentification.hpp"
 
-/// 云台最大角速度输入 (rad/s)
-/// Maximum angular-velocity input of the gimbal (rad/s)
-static constexpr float GIMBAL_MAX_SPEED = static_cast<float>(LibXR::TWO_PI) * 2.0f;
-
-/**
- * @brief 云台模式事件。
- *        Gimbal mode events.
- */
-enum class GimbalEvent : uint8_t
-{
-  SET_MODE_RELAX,           ///< 放松：失能电机，目标清零
-                            ///< Relax: motors disabled, targets cleared
-  SET_MODE_COMMON,          ///< 常规控制
-                            ///< Normal control
-  SET_MODE_AUTOPATROL,      ///< 自动巡逻
-                            ///< Automatic patrol
-  SET_MODE_LOW_SENSITIVITY  ///< 低灵敏度：操作员输入乘以 0.1
-                            ///< Low sensitivity: operator input scaled by 0.1
-};
+class Referee;
 
 /**
  * @brief 云台控制模块：pitch / yaw 两轴的角度环与角速度环闭环控制。
@@ -58,6 +43,60 @@ enum class GimbalEvent : uint8_t
 class Gimbal
 {
  public:
+  enum class YawAlgorithm { PID, LQR, EISMC };
+
+  /// Ozone: relative IMU yaw turn in degrees [-180, 180] while in RELAX; 999 disables.
+  volatile float manual_yaw_delta_deg_ = MANUAL_YAW_DISABLED_DEG;
+
+  struct YawControl
+  {
+    struct PID
+    {
+      LibXR::PID<float>::Param angle;
+      LibXR::PID<float>::Param omega;
+    };
+
+    struct LQR
+    {
+      struct Eso
+      {
+        float bandwidth;
+        float comp_gain;
+        float comp_limit;
+      };
+
+      float k_theta;
+      float k_omega;
+      Eso eso;
+    };
+
+    struct SMC
+    {
+      float K;
+      float c1;
+      float c2;
+      float eta;
+      float phi;
+      float pos_eps;
+      float integral_limit;
+      float output_limit;
+    };
+
+    YawAlgorithm algorithm;
+    PID pid;
+    LQR lqr;
+    SMC smc;
+    float friction_error_gain;  ///< LQR、EISMC 将 yaw 误差换为摩擦补偿参考速度的系数 (1/s)
+  };
+
+  struct RemotePitch
+  {
+    float max_speed;
+    float damping;
+    float coulomb;
+    float friction_smoothing;
+  };
+
   /**
    * @brief 云台配置参数。
    *        Gimbal configuration parameters.
@@ -66,9 +105,9 @@ class Gimbal
   {
     uint32_t task_stack_depth;  ///< 线程栈深
     ///< Thread stack depth
-    LibXR::PID<float>::Param pid_yaw_angle;  ///< yaw 角度环 PID
+    LibXR::PID<float>::Param pid_yaw_angle;  ///< yaw 角度环 PID（旧配置入口）
     ///< Yaw angle-loop PID
-    LibXR::PID<float>::Param pid_yaw_omega;  ///< yaw 角速度环 PID
+    LibXR::PID<float>::Param pid_yaw_omega;  ///< yaw 角速度环 PID（旧配置入口）
     ///< Yaw angular-velocity-loop PID
     LibXR::PID<float>::Param pid_pit_angle;  ///< pitch 角度环 PID
     ///< Pitch angle-loop PID
@@ -107,6 +146,10 @@ class Gimbal
     ///< Name of the subscribed gimbal angular velocity Topic
     const char* gimbal_cmd_topic_name;  ///< 订阅的云台控制命令 Topic 名称
     ///< Name of the subscribed gimbal command Topic
+    float yaw_fc;  ///< yaw 库仑摩擦补偿幅值 (N·m)
+    ///< Yaw Coulomb friction compensation magnitude (N·m)
+    float yaw_fc_smooth_rate;  ///< 摩擦补偿的平滑速度尺度 (rad/s)，正值启用
+    ///< Friction smoothing speed scale (rad/s); positive to enable
   };
 
   /**
@@ -169,10 +212,49 @@ class Gimbal
                                .thread_priority = LibXR::Thread::Priority::MEDIUM,
                                .euler_topic_name = "ahrs_euler",
                                .gyro_topic_name = "bmi088_gyro",
-                               .gimbal_cmd_topic_name = "gimbal_cmd"})
-      : cmd_(cmd),
-        pid_yaw_angle_(param.pid_yaw_angle),
-        pid_yaw_omega_(param.pid_yaw_omega),
+                               .gimbal_cmd_topic_name = "gimbal_cmd",
+                               .yaw_fc = 0.0f,
+                               .yaw_fc_smooth_rate = 0.0f})
+      : Gimbal(cmd, motor_pit, motor_yaw, referee, param,
+               {.algorithm = YawAlgorithm::PID,
+                .pid = {param.pid_yaw_angle, param.pid_yaw_omega},
+                .lqr = {}, .smc = {}, .friction_error_gain = 0.0f})
+  {
+  }
+
+  Gimbal(CMD& cmd, Motor& motor_pit, Motor& motor_yaw, Referee* referee,
+         const Param& param, const YawControl& yaw, bool hold_pitch_zero_in_common = false,
+         float rc_yaw_accel_limit = 0.0f, GimbalMbcIdentification* mbc_ident = nullptr)
+      : Gimbal(cmd, motor_pit, motor_yaw, referee, param, yaw, hold_pitch_zero_in_common,
+               rc_yaw_accel_limit, mbc_ident, {})
+  {
+  }
+
+  Gimbal(CMD& cmd, Motor& motor_pit, Motor& motor_yaw, Referee* referee,
+         const Param& param, const YawControl& yaw, const RemotePitch& rc_pitch)
+      : Gimbal(cmd, motor_pit, motor_yaw, referee, param, yaw, false, 0.0f, nullptr, rc_pitch)
+  {
+  }
+
+  Gimbal(CMD& cmd, Motor& motor_pit, Motor& motor_yaw, Referee* referee,
+         const Param& param, const YawControl& yaw, bool hold_pitch_zero_in_common,
+         float rc_yaw_accel_limit, GimbalMbcIdentification* mbc_ident, const RemotePitch& rc_pitch)
+      : mbc_ident_(mbc_ident),
+        cmd_(cmd),
+        yaw_algorithm_(yaw.algorithm),
+        yaw_lqr_(yaw.lqr),
+        yaw_eso_({yaw.lqr.eso.bandwidth, yaw.lqr.eso.comp_gain, yaw.lqr.eso.comp_limit}),
+        yaw_eismc_({.J = param.j_yaw,
+                    .K = yaw.smc.K,
+                    .c1 = yaw.smc.c1,
+                    .c2 = yaw.smc.c2,
+                    .eta = yaw.smc.eta,
+                    .phi = yaw.smc.phi,
+                    .pos_eps = yaw.smc.pos_eps,
+                    .integral_limit = yaw.smc.integral_limit,
+                    .output_limit = yaw.smc.output_limit}),
+        pid_yaw_angle_(yaw.pid.angle),
+        pid_yaw_omega_(yaw.pid.omega),
         pid_pit_angle_(param.pid_pit_angle),
         pid_pit_omega_(param.pid_pit_omega),
         motor_yaw_(&motor_yaw),
@@ -182,6 +264,9 @@ class Gimbal
         pit_lc_(param.pit_lc),
         pit_theta_(param.pit_theta),
         yaw_k_(param.yaw_k),
+        yaw_fc_(param.yaw_fc),
+        yaw_fc_smooth_rate_(param.yaw_fc_smooth_rate),
+        yaw_fc_error_gain_(yaw.friction_error_gain),
         j_pit_(param.j_pit),
         j_yaw_(param.j_yaw),
         pit_zero_(param.pit_zero),
@@ -189,6 +274,9 @@ class Gimbal
         patrol_range_(param.patrol_range),
         patrol_omega_(param.patrol_omega),
         reverse_flag_(param.reverse_flag ? 1.0f : -1.0f),
+        hold_pitch_zero_in_common_(hold_pitch_zero_in_common),
+        rc_yaw_accel_limit_(rc_yaw_accel_limit),
+        rc_pitch_(rc_pitch),
         euler_topic_name_(param.euler_topic_name),
         gyro_topic_name_(param.gyro_topic_name),
         gimbal_cmd_topic_name_(param.gimbal_cmd_topic_name),
@@ -211,7 +299,7 @@ class Gimbal
         {
           UNUSED(in_isr);
           UNUSED(event_id);
-          gimbal->SetMode(GimbalEvent::SET_MODE_RELAX);
+          gimbal->SetMode(GimbalEvent::SET_MODE_COMMON);
         },
         this);
 
@@ -234,9 +322,9 @@ class Gimbal
   };
 
   /**
-   * @brief 控制线程函数：订阅命令、姿态与角速度，每 2 ms 执行一轮 Update、ParseCMD 与 Control。
+   * @brief 控制线程函数：订阅命令、姿态与角速度，每 1 ms 执行一轮 Update、ParseCMD 与 Control。
    *        Control thread function: subscribes to the command, attitude and angular
-   *        velocity Topics and runs Update, ParseCMD and Control every 2 ms.
+   *        velocity Topics and runs Update, ParseCMD and Control every 1 ms.
    *
    * @param gimbal Gimbal 实例指针。
    *               Pointer to the Gimbal instance.
@@ -252,30 +340,40 @@ class Gimbal
     euler_suber.StartWaiting();
     gyro_suber.StartWaiting();
 
+    auto last_wake = LibXR::Timebase::GetMilliseconds();
     gimbal->last_online_time_ = LibXR::Timebase::GetMicroseconds();
 
     while (true)
     {
-      if (cmd_suber.Available())
       {
-        gimbal->cmd_data_ = cmd_suber.GetData();
-        cmd_suber.StartWaiting();
-      }
-      if (euler_suber.Available())
-      {
-        gimbal->euler_ = euler_suber.GetData();
-        euler_suber.StartWaiting();
-      }
-      if (gyro_suber.Available())
-      {
-        gimbal->gyro_data_ = gyro_suber.GetData();
-        gyro_suber.StartWaiting();
-      }
+        LibXR::Mutex::LockGuard lock(gimbal->control_mutex_);
+        const bool cmd_updated = cmd_suber.Available();
+        if (cmd_updated)
+        {
+          gimbal->cmd_data_ = cmd_suber.GetData();
+          cmd_suber.StartWaiting();
+        }
+        if (euler_suber.Available())
+        {
+          gimbal->euler_ = euler_suber.GetData();
+          gimbal->last_euler_us_ = LibXR::Timebase::GetMicroseconds();
+          euler_suber.StartWaiting();
+        }
+        if (gyro_suber.Available())
+        {
+          gimbal->gyro_data_ = gyro_suber.GetData();
+          gimbal->last_gyro_us_ = LibXR::Timebase::GetMicroseconds();
+          gyro_suber.StartWaiting();
+        }
 
-      gimbal->Update();
-      gimbal->ParseCMD();
-      gimbal->Control();
-      LibXR::Thread::Sleep(2);
+        gimbal->Update();
+        const bool mbc_target = gimbal->mbc_ident_ && gimbal->UpdateMbcTargets();
+        const bool yaw_only = gimbal->UpdateManualYawTarget();
+        if (!yaw_only && !mbc_target)
+          gimbal->ParseCMD(cmd_updated);
+        gimbal->Control(yaw_only);
+      }
+      LibXR::Thread::SleepUntil(last_wake, 1);
     }
   };
 
@@ -286,9 +384,12 @@ class Gimbal
    */
   void Update()
   {
-    motor_yaw_->Update();
+    if (!yaw_identifying_)
+    {
+      motor_yaw_->Update();
+      motor_yaw_feedback_ = motor_yaw_->GetFeedback();
+    }
     motor_pit_->Update();
-    motor_yaw_feedback_ = motor_yaw_->GetFeedback();
     motor_pit_feedback_ = motor_pit_->GetFeedback();
 
     auto now = LibXR::Timebase::GetMicroseconds();
@@ -307,60 +408,77 @@ class Gimbal
    *        Parse the command according to the CMD control mode and the gimbal mode, and
    *        update the yaw and pitch targets and their derivatives.
    */
-  void ParseCMD()
+  void ParseCMD(bool cmd_updated = false)
   {
+    // 上位机目标是绝对角度，不受 CMD 当前模式影响。
+    // Upper-computer targets are absolute angles regardless of the CMD mode.
+    if (cmd_.GetAIGimbalStatus())
+    {
+      target_yaw_cmd_ = cmd_data_.yaw;
+      target_pit_cmd_ = cmd_data_.pit;
+      target_pit_dot_ = cmd_data_.pit_dot;
+      target_pit_ddot_ = cmd_data_.pit_ddot;
+      target_yaw_dot_ = cmd_data_.yaw_dot;
+      target_yaw_ddot_ = cmd_data_.yaw_ddot;
+      return;
+    }
+
     if (cmd_.GetCtrlMode() == CMD::Mode::CMD_OP_CTRL)
     {
-      if (current_mode_ == GimbalEvent::SET_MODE_LOW_SENSITIVITY)
+      if (!(dt_ > 0.0f))
       {
-        target_yaw_cmd_ += cmd_data_.yaw * this->dt_ * GIMBAL_MAX_SPEED * 0.1f;
-        target_pit_cmd_ += cmd_data_.pit * this->dt_ * GIMBAL_MAX_SPEED * 0.1f;
-        target_pit_dot_ = 0.0f;
-        target_pit_ddot_ = 0.0f;
-        target_yaw_dot_ = 0.0f;
         target_yaw_ddot_ = 0.0f;
+        return;
+      }
+
+      const float sensitivity =
+          current_mode_ == GimbalEvent::SET_MODE_LOW_SENSITIVITY ? 0.1f : 1.0f;
+      if (rc_pitch_.max_speed > 0.0f)
+      {
+        if (current_mode_ == GimbalEvent::SET_MODE_RELAX) return;
+        UpdateRemoteRates(cmd_updated, sensitivity);
+        target_yaw_cmd_ += target_yaw_dot_ * dt_;
+        target_pit_cmd_ += target_pit_dot_ * dt_;
+        return;
+      }
+      float yaw_rate = cmd_data_.yaw * GIMBAL_MAX_SPEED * sensitivity;
+      if (yaw_algorithm_ != YawAlgorithm::PID && rc_yaw_accel_limit_ > 0.0f)
+      {
+        const float last_yaw_rate = target_yaw_dot_;
+        const float max_delta = rc_yaw_accel_limit_ * dt_;
+        yaw_rate = std::clamp(yaw_rate, last_yaw_rate - max_delta, last_yaw_rate + max_delta);
+        target_yaw_dot_ = yaw_rate;
+        target_yaw_ddot_ = ReferenceAcceleration(yaw_rate, last_yaw_rate, dt_);
       }
       else
       {
-        target_yaw_cmd_ += cmd_data_.yaw * this->dt_ * GIMBAL_MAX_SPEED * 1.0f;
+        target_yaw_dot_ = 0.0f;
+        target_yaw_ddot_ = 0.0f;
+      }
+      target_yaw_cmd_ += yaw_rate * dt_;
+      target_pit_cmd_ += cmd_data_.pit * GIMBAL_MAX_SPEED * sensitivity * dt_;
+      target_pit_dot_ = 0.0f;
+      target_pit_ddot_ = 0.0f;
+    }
+    else
+    {
+      if (current_mode_ == GimbalEvent::SET_MODE_AUTOPATROL)
+      {
+        target_pit_cmd_ -=
+            patrol_range_ * (2 / M_PI) *
+            asin(sin(patrol_omega_ *
+                     (LibXR::Timebase::GetMilliseconds() - patrol_start_time))) /
+            1000.0f;
+        target_yaw_cmd_ += 1 * dt_;
+      }
+      else
+      {
+        target_yaw_cmd_ -= cmd_data_.yaw * this->dt_ * GIMBAL_MAX_SPEED * 1.0f;
         target_pit_cmd_ += cmd_data_.pit * this->dt_ * GIMBAL_MAX_SPEED * 1.0f;
         target_pit_dot_ = 0.0f;
         target_pit_ddot_ = 0.0f;
         target_yaw_dot_ = 0.0f;
         target_yaw_ddot_ = 0.0f;
-      }
-    }
-    else
-    {
-      if (cmd_.GetAIGimbalStatus())
-      {
-        target_yaw_cmd_ = cmd_data_.yaw;
-        target_pit_cmd_ = cmd_data_.pit;
-        target_pit_dot_ = cmd_data_.pit_dot;
-        target_pit_ddot_ = cmd_data_.pit_ddot;
-        target_yaw_dot_ = cmd_data_.yaw_dot;
-        target_yaw_ddot_ = cmd_data_.yaw_ddot;
-      }
-      else
-      {
-        if (current_mode_ == GimbalEvent::SET_MODE_AUTOPATROL)
-        {
-          target_pit_cmd_ -=
-              patrol_range_ * (2 / M_PI) *
-              asin(sin(patrol_omega_ *
-                       (LibXR::Timebase::GetMilliseconds() - patrol_start_time))) /
-              1000.0f;
-          target_yaw_cmd_ += 1 * dt_;
-        }
-        else
-        {
-          target_yaw_cmd_ -= cmd_data_.yaw * this->dt_ * GIMBAL_MAX_SPEED * 1.0f;
-          target_pit_cmd_ += cmd_data_.pit * this->dt_ * GIMBAL_MAX_SPEED * 1.0f;
-          target_pit_dot_ = 0.0f;
-          target_pit_ddot_ = 0.0f;
-          target_yaw_dot_ = 0.0f;
-          target_yaw_ddot_ = 0.0f;
-        }
       }
     }
   }
@@ -371,23 +489,57 @@ class Gimbal
    *        are relaxed, otherwise they are enabled, cleared of errors or sent torque
    *        commands depending on their state.
    */
-  void Control()
+  void Control(bool yaw_only = false)
   {
     this->torque_ = -this->pit_lc_ * sinf(euler_.Pitch() + this->pit_theta_);
     float out_pit = 0.0f;
     float out_yaw = 0.0f;
 
-    PitchLimit(target_pit_cmd_, euler_.Pitch(), motor_pit_feedback_.abs_angle,
-               pit_max_angle_, pit_min_angle_, reverse_flag_);
-    Solve(out_pit, out_yaw, target_pit_cmd_, target_yaw_cmd_, dt_);
+    float target_pit = target_pit_cmd_;
+    bool pitch_limited = false;
+    if (!yaw_only)
+    {
+      const bool hold_pitch = hold_pitch_zero_in_common_ &&
+                              current_mode_ == GimbalEvent::SET_MODE_COMMON;
+      if (hold_pitch)
+      {
+        target_pit_cmd_ = 0.0f;
+        target_pit_dot_ = 0.0f;
+        target_pit_ddot_ = 0.0f;
+        target_pit = 0.0f;
+      }
+      PitchLimit(target_pit, euler_.Pitch(), motor_pit_feedback_.abs_angle,
+                 pit_max_angle_, pit_min_angle_, reverse_flag_);
+      pitch_limited = target_pit != target_pit_cmd_;
+      if (!hold_pitch) target_pit_cmd_ = target_pit;
+    }
+    Solve(out_pit, out_yaw, target_pit, target_yaw_cmd_, dt_, pitch_limited, yaw_only);
+
+    if (yaw_algorithm_ == YawAlgorithm::LQR && yaw_lqr_.eso.bandwidth > 0.0f)
+    {
+      if ((!yaw_only && current_mode_ == GimbalEvent::SET_MODE_RELAX) || yaw_identifying_ ||
+          motor_yaw_feedback_.state != 1)
+      {
+        yaw_eso_.Reset();
+      }
+      else
+      {
+        // Use the motor's reported torque so driver clipping is reflected in the input.
+        const float omega = motor_yaw_feedback_.omega;
+        const float nominal_load = yaw_k_ * omega + YawCoulombTorque(omega);
+        out_yaw += yaw_eso_.Update(euler_.Yaw(), gyro_data_.z(),
+                                  motor_yaw_feedback_.torque - nominal_load, j_yaw_, dt_);
+      }
+    }
+
     auto yaw_motor_cmd =
         Motor::MotorCmd({.mode = Motor::ControlMode::MODE_TORQUE, .torque = out_yaw});
     auto pit_motor_cmd =
         Motor::MotorCmd({.mode = Motor::ControlMode::MODE_TORQUE, .torque = out_pit});
 
-    if (current_mode_ == GimbalEvent::SET_MODE_RELAX)
+    if (!yaw_only && current_mode_ == GimbalEvent::SET_MODE_RELAX)
     {
-      motor_yaw_->Relax();
+      if (!yaw_identifying_) motor_yaw_->Relax();
       motor_pit_->Relax();
       return;
     }
@@ -409,8 +561,21 @@ class Gimbal
       }
     };
 
-    motor_control(motor_pit_, motor_pit_feedback_, pit_motor_cmd);
-    motor_control(motor_yaw_, motor_yaw_feedback_, yaw_motor_cmd);
+    if (yaw_only)
+      motor_pit_->Relax();
+    else
+      motor_control(motor_pit_, motor_pit_feedback_, pit_motor_cmd);
+    if (!yaw_identifying_)
+      motor_control(motor_yaw_, motor_yaw_feedback_, yaw_motor_cmd);
+
+    if (!yaw_only && mbc_ident_ && motor_pit_feedback_.state == 1 &&
+        motor_yaw_feedback_.state == 1 &&
+        !yaw_identifying_)
+    {
+      mbc_sample_.u_pit = out_pit;
+      mbc_sample_.u_yaw = out_yaw;
+      mbc_ident_->Record(mbc_sample_);
+    }
   }
 
   /**
@@ -423,8 +588,47 @@ class Gimbal
    */
   LibXR::Event& GetEvent() { return gimbal_event_; }
 
+  /**
+   * @brief 供独立辨识模块借用 yaw 电机，切换时等待当前控制轮结束。
+   *        Let an independent identifier borrow the yaw motor between control cycles.
+   *
+   * @return true 暂停 yaw 电机读写，false 恢复并以当前姿态重置 yaw 目标。
+   *         Callback accepting true to yield, false to resume at the current attitude.
+   */
+  LibXR::Callback<bool> GetYawIdentificationControl()
+  {
+    return LibXR::Callback<bool>::Create(
+        [](bool, Gimbal* gimbal, bool identifying)
+        {
+          LibXR::Mutex::LockGuard lock(gimbal->control_mutex_);
+          gimbal->yaw_identifying_ = identifying;
+          if (identifying) gimbal->manual_yaw_delta_deg_ = MANUAL_YAW_DISABLED_DEG;
+          gimbal->target_yaw_cmd_ = gimbal->euler_.Yaw();
+          gimbal->target_yaw_dot_ = 0.0f;
+          gimbal->target_yaw_ddot_ = 0.0f;
+          gimbal->last_rc_sample_us_ = 0;
+          gimbal->last_yaw_omega_ = 0.0f;
+          gimbal->ResetYawController();
+        },
+        this);
+  }
+
  private:
+  LibXR::Mutex control_mutex_;
+  bool yaw_identifying_ = false;
+  static constexpr float MANUAL_YAW_DISABLED_DEG = 999.0f;
+  bool manual_yaw_active_ = false;
+  float applied_yaw_delta_deg_ = MANUAL_YAW_DISABLED_DEG;
+  LibXR::CycleValue<float> manual_yaw_target_ = 0.0f;
+  GimbalMbcIdentification* const mbc_ident_;
+  GimbalMbcIdentification::Sample mbc_sample_{};
+  uint64_t last_euler_us_ = 0;
+  uint64_t last_gyro_us_ = 0;
   CMD& cmd_;
+  YawAlgorithm yaw_algorithm_;
+  YawControl::LQR yaw_lqr_;
+  YawEso yaw_eso_;
+  EISMC yaw_eismc_;
   LibXR::PID<float> pid_yaw_angle_;
   LibXR::PID<float> pid_yaw_omega_;
   LibXR::PID<float> pid_pit_angle_;
@@ -451,6 +655,9 @@ class Gimbal
   float pit_lc_ = 0.0f;
   float pit_theta_ = 0.0f;
   float yaw_k_ = 0.0f;
+  float yaw_fc_ = 0.0f;
+  float yaw_fc_smooth_rate_ = 0.0f;
+  float yaw_fc_error_gain_ = 0.0f;
   float target_yaw_dot_ = 0.0f;
   float target_yaw_ddot_ = 0.0f;
   float target_pit_dot_ = 0.0f;
@@ -468,6 +675,11 @@ class Gimbal
   float last_pit_omega_ = 0.0f;
   float last_yaw_omega_ = 0.0f;
   float reverse_flag_ = 1.0f;
+  const bool hold_pitch_zero_in_common_;
+  const float rc_yaw_accel_limit_;
+  const RemotePitch rc_pitch_;
+  uint64_t last_rc_sample_us_ = 0;
+  uint64_t rc_sample_period_us_ = 0;
   LibXR::MillisecondTimestamp patrol_start_time = 0.0f;
   float dt_ = 0.0f;
   LibXR::MicrosecondTimestamp last_online_time_;
@@ -476,6 +688,34 @@ class Gimbal
   const char* gimbal_cmd_topic_name_;
   Referee* referee_;
   LibXR::Thread thread_;
+
+  void UpdateRemoteRates(bool cmd_updated, float sensitivity)
+  {
+    const uint64_t now = last_online_time_;
+    if (cmd_updated)
+    {
+      const float yaw_rate = cmd_data_.yaw * GIMBAL_MAX_SPEED * sensitivity;
+      const float pitch_rate = cmd_data_.pit * rc_pitch_.max_speed * sensitivity;
+      rc_sample_period_us_ = last_rc_sample_us_ ? now - last_rc_sample_us_ : 0;
+      if (rc_sample_period_us_ != 0)
+      {
+        const float period = rc_sample_period_us_ * 1e-6f;
+        target_yaw_ddot_ = ReferenceAcceleration(yaw_rate, target_yaw_dot_, period);
+        target_pit_ddot_ = ReferenceAcceleration(pitch_rate, target_pit_dot_, period);
+      }
+      else
+      {
+        target_yaw_ddot_ = target_pit_ddot_ = 0.0f;
+      }
+      target_yaw_dot_ = yaw_rate;
+      target_pit_dot_ = pitch_rate;
+      last_rc_sample_us_ = now;
+    }
+    else if (now - last_rc_sample_us_ >= rc_sample_period_us_)
+    {
+      target_yaw_ddot_ = target_pit_ddot_ = 0.0f;
+    }
+  }
 
   /**
    * @brief 把 pitch 电机角度上下限换算为欧拉角范围，并限制 pitch 目标；上下限均为 0 时不限位。
@@ -517,6 +757,87 @@ class Gimbal
     target_pit = std::clamp(target_pit, lower_bound, upper_bound);
   }
 
+  bool ImuSamplesFresh(uint64_t now) const
+  {
+    return last_euler_us_ && last_gyro_us_ &&
+           now - last_euler_us_ < 50000 && now - last_gyro_us_ < 20000;
+  }
+
+  bool UpdateManualYawTarget()
+  {
+    const float delta_deg = manual_yaw_delta_deg_;
+    const bool requested = current_mode_ == GimbalEvent::SET_MODE_RELAX && !yaw_identifying_ &&
+                           delta_deg >= -180.0f && delta_deg <= 180.0f;
+    if (!requested) applied_yaw_delta_deg_ = MANUAL_YAW_DISABLED_DEG;
+
+    const bool active = requested && ImuSamplesFresh(last_online_time_) &&
+                        std::isfinite(euler_.Yaw()) &&
+                        std::isfinite(euler_.Pitch()) && std::isfinite(euler_.Roll()) &&
+                        gyro_data_.allFinite() && motor_yaw_feedback_.temp < 70.0f &&
+                        std::isfinite(motor_yaw_feedback_.omega) && dt_ > 0.0f && dt_ <= 0.02f;
+    if (manual_yaw_active_ != active)
+    {
+      ResetYawController();
+      last_yaw_omega_ = 0.0f;
+      manual_yaw_active_ = active;
+    }
+    if (active)
+    {
+      if (delta_deg != applied_yaw_delta_deg_)
+      {
+        const float delta_rad = delta_deg * (static_cast<float>(LibXR::TWO_PI) / 360.0f);
+        manual_yaw_target_ = euler_.Yaw() + delta_rad;
+        applied_yaw_delta_deg_ = delta_deg;
+      }
+      target_yaw_cmd_ = manual_yaw_target_;
+      target_yaw_dot_ = 0.0f;
+      target_yaw_ddot_ = 0.0f;
+    }
+    return active;
+  }
+
+  bool UpdateMbcTargets()
+  {
+    const uint64_t now = LibXR::Timebase::GetMicroseconds();
+    const float pit = euler_.Pitch();
+    const float yaw = euler_.Yaw();
+    const float roll = euler_.Roll();
+    const float cos_pit = std::cos(pit);
+    const float cos_roll = std::cos(roll);
+    const float sin_roll = std::sin(roll);
+    const bool valid_pose = std::abs(cos_pit) > 0.5f && std::isfinite(yaw) &&
+                            std::isfinite(roll) && gyro_data_.allFinite();
+    if (valid_pose)
+    {
+      // Convert body-axis gyro data to derivatives of the recorded ZYX angles.
+      mbc_sample_ = {static_cast<uint32_t>(now), pit, yaw,
+                     cos_roll * gyro_data_.y() - sin_roll * gyro_data_.z(),
+                     (sin_roll * gyro_data_.y() + cos_roll * gyro_data_.z()) / cos_pit,
+                     0.0f, 0.0f};
+    }
+    const bool ready = valid_pose && ImuSamplesFresh(now) &&
+                       dt_ > 0.0f && dt_ <= 0.02f && !yaw_identifying_ &&
+                       motor_pit_feedback_.state == 1 && motor_yaw_feedback_.state == 1 &&
+                       motor_pit_feedback_.temp < 70.0f && motor_yaw_feedback_.temp < 70.0f;
+    float pitch_lo = -3.14159265f;
+    float pitch_hi = 3.14159265f;
+    PitchLimit(pitch_lo, pit, motor_pit_feedback_.position,
+               pit_max_angle_, pit_min_angle_, reverse_flag_);
+    PitchLimit(pitch_hi, pit, motor_pit_feedback_.position,
+               pit_max_angle_, pit_min_angle_, reverse_flag_);
+    float pitch_target = target_pit_cmd_;
+    float yaw_target = target_yaw_cmd_;
+    if (!mbc_ident_->Update(current_mode_ == GimbalEvent::SET_MODE_COMMON, ready, dt_,
+                            mbc_sample_, pitch_lo, pitch_hi, pitch_target, yaw_target))
+      return false;
+    target_pit_cmd_ = pitch_target;
+    target_yaw_cmd_ = yaw_target;
+    target_pit_dot_ = mbc_ident_->GetPitchReferenceVelocity();
+    target_pit_ddot_ = 0.0f;
+    target_yaw_dot_ = target_yaw_ddot_ = 0.0f;
+    return true;
+  }
+
   /**
    * @brief 解算两轴的力矩输出：角度环、角速度环、转动惯量前馈与补偿项。
    *        Solve the torque outputs of both axes: angle loop, angular-velocity loop,
@@ -534,25 +855,99 @@ class Gimbal
    *            Control period (s).
    */
   void Solve(float& pit_output, float& yaw_output, float target_pit_angle,
-             const LibXR::CycleValue<float>& target_yaw_angle, float dt_)
+             const LibXR::CycleValue<float>& target_yaw_angle, float dt_,
+             bool pitch_limited = false, bool yaw_only = false)
   {
-    float pit_error = target_pit_angle - euler_.Pitch();
-    float target_pit_omega =
-        pid_pit_angle_.Calculate(pit_error, 0.0f, dt_) + target_pit_dot_;
-    float ff_pit = JFeedforward(target_pit_omega, last_pit_omega_, dt_, j_pit_) +
-                   j_pit_ * target_pit_ddot_;
-    float gravity_ff_pit = -this->pit_lc_ * sinf(euler_.Pitch() + this->pit_theta_);
-    float fb_pit = pid_pit_omega_.Calculate(target_pit_omega, gyro_data_.y(), dt_);
-    pit_output = ff_pit + fb_pit + gravity_ff_pit;
-    last_pit_omega_ = target_pit_omega;
-    float yaw_error = target_yaw_angle - euler_.Yaw();
-    float target_yaw_omega =
-        pid_yaw_angle_.Calculate(yaw_error, 0.0f, dt_) + target_yaw_dot_;
-    float ff_yaw = JFeedforward(target_yaw_omega, last_yaw_omega_, dt_, j_yaw_) +
-                   j_yaw_ * target_yaw_ddot_;
-    float fb_yaw = pid_yaw_omega_.Calculate(target_yaw_omega, gyro_data_.z(), dt_);
-    yaw_output = ff_yaw + fb_yaw + motor_yaw_feedback_.omega * this->yaw_k_;
-    last_yaw_omega_ = target_yaw_omega;
+    const bool remote_pitch = rc_pitch_.max_speed > 0.0f;
+    float pit_omega = gyro_data_.y();
+    float yaw_omega = gyro_data_.z();
+    const float cos_pit = std::cos(euler_.Pitch());
+    if (remote_pitch && std::abs(cos_pit) > 0.5f)
+    {
+      const float cos_roll = std::cos(euler_.Roll());
+      const float sin_roll = std::sin(euler_.Roll());
+      pit_omega = cos_roll * gyro_data_.y() - sin_roll * gyro_data_.z();
+      yaw_omega = (sin_roll * gyro_data_.y() + cos_roll * gyro_data_.z()) / cos_pit;
+    }
+
+    if (!yaw_only)
+    {
+      float pit_error = target_pit_angle - euler_.Pitch();
+      const float pit_ref_rate = remote_pitch && pitch_limited ? 0.0f : target_pit_dot_;
+      float target_pit_omega =
+          pid_pit_angle_.Calculate(pit_error, 0.0f, dt_) + pit_ref_rate;
+      const float pit_ref_accel = remote_pitch && pitch_limited ? 0.0f : target_pit_ddot_;
+      float ff_pit = j_pit_ * pit_ref_accel;
+      if (remote_pitch)
+      {
+        ff_pit += rc_pitch_.damping * motor_pit_feedback_.omega +
+                  CoulombTorque(target_pit_omega, rc_pitch_.coulomb, rc_pitch_.friction_smoothing);
+      }
+      else
+      {
+        ff_pit += JFeedforward(target_pit_omega, last_pit_omega_, dt_, j_pit_);
+      }
+      float gravity_ff_pit = -this->pit_lc_ * sinf(euler_.Pitch() + this->pit_theta_);
+      float fb_pit = pid_pit_omega_.Calculate(target_pit_omega, pit_omega, dt_);
+      pit_output = ff_pit + fb_pit + gravity_ff_pit;
+      last_pit_omega_ = target_pit_omega;
+    }
+    if (yaw_identifying_)
+    {
+      yaw_output = 0.0f;
+      return;
+    }
+    const float yaw_error = target_yaw_angle - euler_.Yaw();
+    float friction_rate = target_yaw_dot_ + yaw_fc_error_gain_ * yaw_error;
+    float ff_yaw = j_yaw_ * target_yaw_ddot_;
+    float fb_yaw = 0.0f;
+    switch (yaw_algorithm_)
+    {
+      case YawAlgorithm::PID:
+      {
+        const float target_yaw_omega =
+            pid_yaw_angle_.Calculate(yaw_error, 0.0f, dt_) + target_yaw_dot_;
+        ff_yaw += JFeedforward(target_yaw_omega, last_yaw_omega_, dt_, j_yaw_);
+        fb_yaw = pid_yaw_omega_.Calculate(target_yaw_omega, yaw_omega, dt_);
+        friction_rate = target_yaw_omega;
+        last_yaw_omega_ = target_yaw_omega;
+        break;
+      }
+      case YawAlgorithm::LQR:
+        fb_yaw = yaw_lqr_.k_theta * yaw_error +
+                 yaw_lqr_.k_omega * (target_yaw_dot_ - yaw_omega);
+        break;
+      case YawAlgorithm::EISMC:
+        // The shared feedforward already handles target_yaw_ddot_.
+        fb_yaw = yaw_eismc_.Calculate(yaw_error, 0.0f, yaw_omega, target_yaw_dot_, 0.0f, dt_);
+        break;
+    }
+    const float damping_ff_yaw = yaw_k_ * motor_yaw_feedback_.omega;
+    const float friction_ff_yaw = YawCoulombTorque(friction_rate);
+    yaw_output = ff_yaw + fb_yaw + damping_ff_yaw + friction_ff_yaw;
+  }
+
+  float YawCoulombTorque(float rate) const
+  {
+    return CoulombTorque(rate, yaw_fc_, yaw_fc_smooth_rate_);
+  }
+
+  static float CoulombTorque(float rate, float fc, float smooth_rate)
+  {
+    return smooth_rate > 0.0f ? fc * std::tanh(rate / smooth_rate) : 0.0f;
+  }
+
+  void ResetYawController()
+  {
+    pid_yaw_angle_.Reset();
+    pid_yaw_omega_.Reset();
+    yaw_eismc_.Reset();
+    yaw_eso_.Reset();
+  }
+
+  static float ReferenceAcceleration(float target_omega, float last_omega, float dt)
+  {
+    return (target_omega - last_omega) / dt;
   }
 
   /**
@@ -572,10 +967,7 @@ class Gimbal
    */
   static float JFeedforward(float target_omega, float last_omega, float dt_, float J)
   {
-    float feedforward = 0.0f;
-    float delta_omega = target_omega - last_omega;
-    feedforward = (J * delta_omega / dt_);
-    return feedforward;
+    return J * ReferenceAcceleration(target_omega, last_omega, dt_);
   }
 
   /**
@@ -588,6 +980,7 @@ class Gimbal
    */
   void SetMode(GimbalEvent gimbal_event)
   {
+    LibXR::Mutex::LockGuard lock(control_mutex_);
     if (gimbal_event == current_mode_)
     {
       return;
@@ -602,16 +995,17 @@ class Gimbal
       return;
     }
     current_mode_ = gimbal_event;
+    manual_yaw_delta_deg_ = MANUAL_YAW_DISABLED_DEG;
+    last_rc_sample_us_ = 0;
 
     switch (gimbal_event)
     {
       case GimbalEvent::SET_MODE_RELAX:
-        motor_yaw_->Disable();
+        if (!yaw_identifying_) motor_yaw_->Disable();
         motor_pit_->Disable();
         pid_pit_angle_.Reset();
         pid_pit_omega_.Reset();
-        pid_yaw_angle_.Reset();
-        pid_yaw_omega_.Reset();
+        ResetYawController();
         target_pit_cmd_ = 0.0f;
         target_yaw_cmd_ = 0.0f;
         target_yaw_dot_ = 0.0f;
@@ -620,12 +1014,11 @@ class Gimbal
         target_pit_ddot_ = 0.0f;
         break;
       case GimbalEvent::SET_MODE_COMMON:
-        target_pit_cmd_ = euler_.Pitch();
+        target_pit_cmd_ = hold_pitch_zero_in_common_ ? 0.0f : euler_.Pitch();
         target_yaw_cmd_ = euler_.Yaw();
         pid_pit_angle_.Reset();
         pid_pit_omega_.Reset();
-        pid_yaw_angle_.Reset();
-        pid_yaw_omega_.Reset();
+        ResetYawController();
         last_pit_omega_ = 0.0f;
         last_yaw_omega_ = 0.0f;
         target_yaw_dot_ = 0.0f;
@@ -639,8 +1032,7 @@ class Gimbal
         target_yaw_cmd_ = euler_.Yaw();
         pid_pit_angle_.Reset();
         pid_pit_omega_.Reset();
-        pid_yaw_angle_.Reset();
-        pid_yaw_omega_.Reset();
+        ResetYawController();
         last_pit_omega_ = 0.0f;
         last_yaw_omega_ = 0.0f;
         target_yaw_dot_ = 0.0f;
@@ -653,8 +1045,7 @@ class Gimbal
         target_yaw_cmd_ = euler_.Yaw();
         pid_pit_angle_.Reset();
         pid_pit_omega_.Reset();
-        pid_yaw_angle_.Reset();
-        pid_yaw_omega_.Reset();
+        ResetYawController();
         last_pit_omega_ = 0.0f;
         last_yaw_omega_ = 0.0f;
         target_yaw_dot_ = 0.0f;
