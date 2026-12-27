@@ -5,7 +5,7 @@
 | type | motor_yaw | 构造参数 motor_extra | Yaw 控制 |
 | --- | --- | --- | --- |
 | `Gimbal::Type::NORMAL` | Yaw | `nullptr` | PID / LQR / SMC |
-| `Gimbal::Type::FOLD` | Yaw | `'&motor_fold'` | 同普通云台，固定 1 ms，使用底盘角速度补偿 |
+| `Gimbal::Type::FOLD` | Yaw | `'&motor_fold'` | 同普通云台，固定 1 ms |
 | `Gimbal::Type::DOUBLE_YAW` | 小 Yaw | `'&motor_yaw_big'` | 双轴 LQR，忽略单轴选择器 |
 
 `Gimbal.hpp` 负责事件、命令、线程和电机收发。[折叠机构](FoldGimbal.hpp)和[双轴协调](DoubleYaw.hpp)复用入口。[control](control) 集中存放 LQR、前馈和 ESO。PID 直接使用 BSP 的 LibXR，SMC 需要工程提供支持 `EISMC(const Param&)` 的 [EISMC.hpp](https://github.com/QDU-Robomaster/Gimbal/blob/f6343024092beda665a888bf5be4cbebb824d634/EISMC.hpp)。旧版需要 hw/app 的接口不兼容。未安装时省略 smc 区块，PID、LQR 仍可用。
@@ -37,7 +37,7 @@
             .folded_position=-2.55f, .open_position=-1.32f,.velocity_gain=0.0017f})
 ```
 
-折叠 PID 示例为零，使用前须按实机配置。折叠构型沿用原分支 Pitch 欧拉角和陀螺 Y 反号，进入 `SET_MODE_FOLD` 依次避让、对正、折叠、保持。单轴阻尼使用目标速度减去低通估计的底盘速度，base_tau 为 0 时直接使用参考速度。1 ms 是调度目标，反馈计算使用实测 dt。
+折叠 PID 示例为零，使用前须按实机配置。折叠构型沿用原分支 Pitch 欧拉角和陀螺 Y 反号，进入 `SET_MODE_FOLD` 依次避让、对正、折叠、保持。1 ms 是调度目标，反馈计算使用实测 dt。
 
 ```yaml
       - double_yaw: >-
@@ -47,6 +47,12 @@
 ```
 
 双轴控制和[设计脚本](tools/design_dual_yaw_lqr.m)改编自 [Kevin79111/Doubleyaw LQR](https://github.com/Kevin79111/Doubleyaw/tree/62cc6c7a24431cc53973e3dc8740d311fe6a9eec)（Apache-2.0）。四个状态依次为 IMU 实际角减目标角、小轴编码器相对 yaw_zero 的偏角、大轴电机角速度的负值、陀螺 Z 减目标角速度。大轴用负的第一行点积，小轴用第二行点积。加速度前馈使用 j_yaw 作为小轴惯量，大小轴反向叠加。默认增益及温度、力矩参数来自参考车，需按实机重新核对。两轴均就绪才输出双轴力矩。
+
+## 单轴 Yaw 阻尼前馈
+
+普通和折叠云台的 PID、LQR、SMC 默认使用 `yaw_k * (目标角速度 - 估算底盘角速度)`。PID 的目标角速度为位置环输出加命令角速度，LQR 和 SMC 使用命令角速度加 `yaw.ff.error_gain * 角度误差`。大小 Yaw 沿用双轴 LQR。
+
+底盘角速度由 IMU 的 Yaw 角速度减去电机相对角速度后低通得到。请确认两者正方向一致。滤波时间常数 `yaw.ff.base_tau` 默认 0.05 s，沿用旧约定，设为 0 时直接使用目标角速度。若 `yaw_k` 为 0，阻尼力矩也为 0。旧配置中如有 `reference_damping`，请删除该字段。
 
 ## 迁移
 

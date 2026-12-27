@@ -14,6 +14,7 @@ depends:
 // clang-format on
 
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <optional>
@@ -108,8 +109,8 @@ class Gimbal {
     ///< times its weight (N)
     float pit_theta;  ///< pitch 质心与重力轴线夹角 (rad)
     ///< Angle between the pitch center of mass and the gravity axis (rad)
-    float yaw_k;  ///< yaw 阻尼系数，乘以 yaw 电机角速度
-    ///< Yaw damping coefficient, multiplies the yaw motor angular velocity
+    float yaw_k;  ///< yaw 粘滞阻尼系数，乘以相对底盘的目标角速度
+    ///< Viscous damping coefficient for the target yaw rate relative to the chassis
     float j_pit;  ///< pitch 转动惯量 (kg·m^2)
     ///< Pitch moment of inertia (kg·m^2)
     float j_yaw;  ///< yaw 转动惯量 (kg·m^2)
@@ -248,7 +249,6 @@ class Gimbal {
     if (type == Type::FOLD) {
       fold_.emplace(fold);
       period_ms_ = 1;
-      ff_.reference_damping = true;
       fold_zero_ = fold.align_yaw;
     }
     if (type == Type::DOUBLE_YAW) double_yaw_.emplace(double_yaw);
@@ -506,21 +506,18 @@ class Gimbal {
       motor->Control(Motor::MotorCmd{.mode = Motor::ControlMode::MODE_TORQUE,
                                      .torque = torque});
   }
-  float PitchTorque() {
-    float pit_error = target_pit_cmd_ - euler_.Pitch();
-    float target_pit_omega =
-        pid_pit_angle_.Calculate(pit_error, 0.0f, dt_) + target_pit_dot_;
-    float ff_pit =
-        Feedforward::Inertia(j_pit_, target_pit_omega, last_pit_omega_, dt_) +
-        j_pit_ * target_pit_ddot_;
-    float gravity_ff_pit =
-        Feedforward::Gravity(pit_lc_, euler_.Pitch(), pit_theta_);
-    float fb_pit =
-        pid_pit_omega_.Calculate(target_pit_omega, gyro_data_.y(), dt_);
-    float pit_output = ff_pit + fb_pit + gravity_ff_pit;
-    last_pit_omega_ = target_pit_omega;
 
-    return pit_output;
+  float PitchTorque() {
+    const float error = target_pit_cmd_ - euler_.Pitch();
+    const float target_rate =
+        pid_pit_angle_.Calculate(error, 0.0f, dt_) + target_pit_dot_;
+    const float inertia = j_pit_ * (target_rate - last_pit_omega_) / dt_ +
+                          j_pit_ * target_pit_ddot_;
+    const float gravity = -pit_lc_ * std::sin(euler_.Pitch() + pit_theta_);
+    const float feedback =
+        pid_pit_omega_.Calculate(target_rate, gyro_data_.y(), dt_);
+    last_pit_omega_ = target_rate;
+    return inertia + feedback + gravity;
   }
 
   float YawTorque(float error) {
@@ -533,8 +530,7 @@ class Gimbal {
       case YawController::PID:
         target_rate = pid_yaw_angle_.Calculate(error, 0, dt_) + target_yaw_dot_;
         feedback = pid_yaw_omega_.Calculate(target_rate, omega, dt_);
-        inertia +=
-            Feedforward::Inertia(j_yaw_, target_rate, last_yaw_omega_, dt_);
+        inertia += j_yaw_ * (target_rate - last_yaw_omega_) / dt_;
         last_yaw_omega_ = target_rate;
         break;
       case YawController::LQR:
@@ -547,13 +543,14 @@ class Gimbal {
         break;
 #endif
     }
-    float joint_rate = ff_.JointRate(target_rate, omega, euler_.Pitch(),
-                                     motor_yaw_feedback_.omega, dt_);
-    float correction =
-        eso_.Update(euler_.Yaw(), omega, last_yaw_torque_ - ff_.Coulomb(omega),
-                    j_yaw_, dt_);
-    last_yaw_torque_ = feedback + inertia + yaw_k_ * joint_rate +
-                       ff_.Coulomb(friction_rate) + correction;
+
+    const float chassis_rate = ff_.EstimateChassisRate(
+        omega, euler_.Pitch(), motor_yaw_feedback_.omega, dt_);
+    const float damping = yaw_k_ * (target_rate - chassis_rate);
+    const float friction = ff_.Coulomb(friction_rate);
+    const float correction = eso_.Update(
+        euler_.Yaw(), omega, last_yaw_torque_ - ff_.Coulomb(omega), j_yaw_, dt_);
+    last_yaw_torque_ = feedback + inertia + damping + friction + correction;
     return last_yaw_torque_;
   }
 
