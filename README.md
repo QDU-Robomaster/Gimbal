@@ -1,44 +1,58 @@
 # Gimbal
 
-云台控制模块，提供串级 PID、单轴 LQR 和 EISMC 三种 yaw 控制版本。三种版本的 pitch 均使用串级 PID。
+一个 XRobot 实例、一条控制线程。先选机械构型，再选控制方式。Pitch 使用 LibXR 串级 PID。
 
-Gimbal control module with three yaw controllers: cascaded PID, single-axis LQR, and EISMC. All three use cascaded PID on pitch.
+| type | motor_yaw | 构造参数 motor_extra | Yaw 控制 |
+| --- | --- | --- | --- |
+| `Gimbal::Type::NORMAL` | Yaw | `nullptr` | PID / LQR / SMC |
+| `Gimbal::Type::FOLD` | Yaw | `'&motor_fold'` | 同普通云台，固定 1 ms，使用底盘角速度补偿 |
+| `Gimbal::Type::DOUBLE_YAW` | 小 Yaw | `'&motor_yaw_big'` | 双轴 LQR，忽略单轴选择器 |
 
-## 控制器选择 / Controller variants
+`Gimbal.hpp` 负责事件、命令、线程和电机收发。[折叠机构](FoldGimbal.hpp)和[双轴协调](DoubleYaw.hpp)复用入口。[control](control) 集中存放 LQR、前馈和 ESO。PID 直接使用 BSP 的 LibXR，SMC 需要工程提供支持 `EISMC(const Param&)` 的 [EISMC.hpp](https://github.com/QDU-Robomaster/Gimbal/blob/f6343024092beda665a888bf5be4cbebb824d634/EISMC.hpp)。旧版需要 hw/app 的接口不兼容。未安装时省略 smc 区块，PID、LQR 仍可用。
 
-| 头文件 / Header | yaw 控制与配置 / Yaw control and configuration |
-| --- | --- |
-| [Gimbal_PID.hpp](Gimbal_PID.hpp) | 串级 PID。用 `yaw_fc` 配置库仑摩擦补偿幅值。 / Cascaded PID with Coulomb friction compensation configured through `yaw_fc`. |
-| [Gimbal_LQR.hpp](Gimbal_LQR.hpp) | 单轴 LQR。将 MATLAB 算出的 `K(1)`、`K(2)` 分别填入 `k_theta`、`k_omega`，可通过 `yaw_eso` 启用 LESO。 / Single-axis LQR with MATLAB gains `K(1)` and `K(2)` mapped to `k_theta` and `k_omega`, and optional LESO through `yaw_eso`. |
-| [Gimbal_SMC.hpp](Gimbal_SMC.hpp) | 使用 SMC 库的 EISMC。调用工程需提供 `EISMC.hpp` 及其对应的 LibXR 应用框架。 / EISMC from the SMC library. The application supplies `EISMC.hpp` and its compatible LibXR application framework. |
+## YAML 选择
 
-在 C++ 工程中选择并实例化一个控制器。现有 xrobot 配置 `QDU-Robomaster/Gimbal` 继续使用 [Gimbal.hpp](Gimbal.hpp)，以下各节描述这个默认入口。
+在原有 args 的 param 之后追加下面六项。原 PID 参数保留在 param.pid_yaw_angle 和 param.pid_yaw_omega。只需改 .controller 这一行，重新生成、编译和烧录。可选值为 Gimbal::YawController::PID、Gimbal::YawController::LQR、Gimbal::YawController::SMC。没有滑模库时删掉 .smc 行，保留右花括号。以下增益只演示格式。
 
-Select and instantiate one controller in the C++ application. The existing xrobot module `QDU-Robomaster/Gimbal` uses [Gimbal.hpp](Gimbal.hpp), which is documented in the sections below.
+```yaml
+      - type: Gimbal::Type::NORMAL
+      - motor_extra: nullptr
+      - yaw: >-
+          Gimbal::YawParam{.controller = Gimbal::YawController::PID,
+           .lqr = {.k_theta=1.95f,.k_omega=0.12f},
+           .smc = {.K=80.f,.c1=40.f,.eta=4.f,.phi=1.5f}
+          }
+      - fold: '{}'
+      - double_yaw: '{}'
+      - period_ms: 2
+```
 
-### 参数辨识 / Parameter identification
+换构型时修改 type、motor_extra 和对应的参数块。折叠构型将 fold 一项替换为下例，保留 double_yaw 为 '{}'。第三个电机须提前实例化。缺少第三电机、重复使用同一电机或普通构型误填第三电机时不启动线程。
 
-在实际装配的云台上用 [SysID](https://github.com/QDU-Robomaster/SysID) 辨识等效转动惯量 `J`、粘性阻尼 `B` 和库仑摩擦 `Fc`，复测后再用于建模和补偿。Use [SysID](https://github.com/QDU-Robomaster/SysID) to identify and validate the effective inertia `J`, viscous damping `B`, and Coulomb friction `Fc` of the assembled gimbal.
+```yaml
+      - fold: >-
+          (FoldGimbal::Param{.pid_fold_angle = {.k=1.f,.p=0.f},
+            .pid_fold_omega = {.k=1.f,.p=0.f}, .pid_fold_velocity = {.k=1.f,.p=0.f},
+            .clear_pitch=0.42f, .align_yaw=0.35f, .folded_pitch=0.07f,
+            .folded_position=-2.55f, .open_position=-1.32f,.velocity_gain=0.0017f})
+```
 
-- `J` (kg·m²) 填入 `j_yaw`，用于惯量前馈、LQR 版的 LESO 和 SMC 版的 EISMC 模型。 / Set `j_yaw` to the identified inertia for feedforward and for the LESO or EISMC model when used.
-- 用辨识的 `J`、`B` (N·m·s/rad) 替换 [MATLAB 单轴 LQR 脚本](tools/design_single_lqr.m) 中的 `J`、`b`。按实际控制周期 `Ts` 和选定的 `Q`、`R` 求出 `K`，填入 `Gimbal_LQR::Gains`。 / Replace the example `J` and `b` in the [MATLAB design script](tools/design_single_lqr.m) with the identified values. Compute `K` for the actual sample period `Ts` and chosen `Q` and `R`, then set `Gimbal_LQR::Gains`.
-- `Fc` (N·m) 可作为 `yaw_fc` 的初值，经实机复测后确认。 / Use the identified Coulomb friction as a starting value for `yaw_fc` and verify it on the hardware.
+折叠 PID 示例为零，使用前须按实机配置。折叠构型沿用原分支 Pitch 欧拉角和陀螺 Y 反号，进入 `SET_MODE_FOLD` 依次避让、对正、折叠、保持。单轴阻尼使用目标速度减去低通估计的底盘速度，base_tau 为 0 时直接使用参考速度。1 ms 是调度目标，反馈计算使用实测 dt。
 
-单轴 LQR 的增益接口和验证方法见[调参文档](docs/single_lqr.md)。See the [single-axis LQR guide](docs/single_lqr.md) for the gain interface and validation.
+```yaml
+      - double_yaw: >-
+          (DoubleYaw::Param{.lqr={.k11=-21.55665f,.k12=23.24139f,.k13=-1.02481f,
+            .k14=-0.16014f,.k21=-19.51729f,.k22=0.f,.k23=-0.07595f,.k24=-0.48924f},
+            .accel_gain=1.f, .accel_limit=0.1f,.small_limit=2.223f,.big_limit=10.f,.small_temp=75.f,.big_temp=90.f})
+```
 
-## 1. 模块作用 / Purpose
+双轴控制和[设计脚本](tools/design_dual_yaw_lqr.m)改编自 [Kevin79111/Doubleyaw LQR](https://github.com/Kevin79111/Doubleyaw/tree/62cc6c7a24431cc53973e3dc8740d311fe6a9eec)（Apache-2.0）。四个状态依次为 IMU 实际角减目标角、小轴编码器相对 yaw_zero 的偏角、大轴电机角速度的负值、陀螺 Z 减目标角速度。大轴用负的第一行点积，小轴用第二行点积。加速度前馈使用 j_yaw 作为小轴惯量，大小轴反向叠加。默认增益及温度、力矩参数来自参考车，需按实机重新核对。两轴均就绪才输出双轴力矩。
 
-构造时，Gimbal 创建线程 `GimbalThread`（栈深 `param.task_stack_depth`，优先级 `param.thread_priority`）。线程订阅云台命令、姿态欧拉角和角速度三个 Topic，每轮依次刷新电机反馈、解析命令、计算并下发输出，然后休眠 2 ms。
+## 迁移
 
-控制以 IMU 欧拉角为角度反馈、IMU 角速度为角速度反馈，两轴各有一组角度环与角速度环。pitch 输出由转动惯量前馈（`j_pit`）、角速度环和重力补偿 `-pit_lc · sin(pitch + pit_theta)` 组成；yaw 输出由转动惯量前馈（`j_yaw`）、角速度环和阻尼项 `yaw_k · yaw 电机角速度` 组成。两轴输出均以力矩模式下发给电机。
+原 dev 普通 Gimbal 配置省略新字段时默认串级 PID 和 2 ms。旧 Gimbal_PID、Gimbal_LQR、Gimbal_SMC 独立入口统一改为 Gimbal，yaw_lqr 对应 yaw.lqr，yaw_eso 对应 yaw.eso，yaw_fc 对应 yaw.ff.fc。原单轴惯量和阻尼仍使用 j_yaw 和 yaw_k。参考[单轴 LQR](docs/single_lqr.md)。
 
-每轮刷新反馈后，Gimbal 发布 yaw 与 pitch 电机相对零点的角度（见第 4 节 Topic）。
-
-pitch 的机械限位由 `pit_max_angle` 与 `pit_min_angle` 给出，二者是 pitch 电机 `abs_angle` 的上下限，均为 0 时不限位。Gimbal 把限位换算为欧拉角范围并限制 pitch 目标，`reverse_flag` 给出电机角与欧拉角的方向关系。
-
-Upon construction, Gimbal creates the thread `GimbalThread` (stack depth `param.task_stack_depth`, priority `param.thread_priority`). The thread subscribes to the gimbal command, attitude Euler angle and angular velocity Topics. Each iteration refreshes the motor feedback, parses the command, computes and sends the outputs, and then sleeps for 2 ms.
-
-The control uses the IMU Euler angles as angle feedback and the IMU angular velocity as angular-velocity feedback, with one angle loop and one angular-velocity loop per axis. The pitch output consists of the moment-of-inertia feedforward (`j_pit`), the angular-velocity loop and the gravity compensation `-pit_lc · sin(pitch + pit_theta)`. The yaw output consists of the moment-of-inertia feedforward (`j_yaw`), the angular-velocity loop and the damping term `yaw_k · yaw motor angular velocity`. Both outputs are sent to the motors in torque mode.
+## 1. 反馈与限位
 
 After each feedback refresh, Gimbal publishes the yaw and pitch motor angles relative to their zero points (see Topic in section 4).
 
@@ -162,41 +176,13 @@ modules:
       - cmd: cmd
       - motor_pit: motor_pit
       - motor_yaw: motor_yaw
-      - referee: '&ref'
+      - referee: '&referee'
       - param:
           task_stack_depth: 1536
-          pid_yaw_angle:
-            k: 1.0f
-            p: 14.0f
-            i: 0.0f
-            d: 0.0f
-            i_limit: 0.0f
-            out_limit: 0.0f
-            cycle: true
-          pid_yaw_omega:
-            k: 1.0f
-            p: 4.8f
-            i: 0.0f
-            d: 0.0f
-            i_limit: 0.0f
-            out_limit: 0.0f
-            cycle: false
-          pid_pit_angle:
-            k: 1.0f
-            p: 13.5f
-            i: 0.0f
-            d: 0.0f
-            i_limit: 0.0f
-            out_limit: 0.0f
-            cycle: true
-          pid_pit_omega:
-            k: 1.0f
-            p: 3.58f
-            i: 0.0f
-            d: 0.01f
-            i_limit: 0.0f
-            out_limit: 0.0f
-            cycle: false
+          pid_yaw_angle: '{.k = 1.0f, .p = 14.0f, .i = 0.0f, .d = 0.0f, .i_limit = 0.0f, .out_limit = 0.0f, .cycle = true}'
+          pid_yaw_omega: '{.k = 1.0f, .p = 4.8f, .i = 0.0f, .d = 0.0f, .i_limit = 0.0f, .out_limit = 0.0f, .cycle = false}'
+          pid_pit_angle: '{.k = 1.0f, .p = 13.5f, .i = 0.0f, .d = 0.0f, .i_limit = 0.0f, .out_limit = 0.0f, .cycle = true}'
+          pid_pit_omega: '{.k = 1.0f, .p = 3.58f, .i = 0.0f, .d = 0.01f, .i_limit = 0.0f, .out_limit = 0.0f, .cycle = false}'
           pit_max_angle: 0.16f
           pit_min_angle: 5.75f
           pit_lc: 0.0f
@@ -210,9 +196,15 @@ modules:
           patrol_omega: 0.0f
           reverse_flag: true
           thread_priority: LibXR::Thread::Priority::HIGH
-          euler_topic_name: "gimbal_euler"
-          gyro_topic_name: "gimbal_gyro"
-          gimbal_cmd_topic_name: "gimbal_cmd"
+          euler_topic_name: '"gimbal_euler"'
+          gyro_topic_name: '"gimbal_gyro"'
+          gimbal_cmd_topic_name: '"gimbal_cmd"'
+      - type: Gimbal::Type::NORMAL
+      - motor_extra: nullptr
+      - yaw: '{}'
+      - fold: '{}'
+      - double_yaw: '{}'
+      - period_ms: 2
 ```
 
 `cmd` 取自 `QDU-Robomaster/CMD` 实例，`motor_pit` 与 `motor_yaw` 取自实现 `Motor` 接口的电机实例（该配置中分别为 `QDU-Robomaster/RMMotor` 与 `QDU-Robomaster/DMMotor` 实例），它们须在本实例之前列出。`referee` 填 `nullptr`，或填 `QDU-Robomaster/Referee` 实例；指针依赖写成 `'&id'`。

@@ -13,4 +13,4 @@ sys_d = c2d(ss(A, B, eye(2), zeros(2,1)), Ts, 'zoh');
 assert(all(abs(poles)<1), 'Nominal closed loop is not stable');
 disp(K); disp(poles);
 fprintf('      k_theta: %.8f\n      k_omega: %.8f\n', K(1), K(2));
-% Copy these gains to Gimbal_LQR::Gains (the yaw_lqr constructor parameter).
+% Copy these gains to YawLQR (the yaw.lqr constructor parameter).

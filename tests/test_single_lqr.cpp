@@ -3,12 +3,12 @@
 #include <cmath>
 #include <iostream>
 
-#include "Gimbal_LQR.hpp"
+#include "control/LQR.hpp"
 constexpr float YAW_FC = .06300068600582383f;
 constexpr float INERTIA = .005505764873850784f;
 constexpr float DAMPING = .03659462621840192f;
 constexpr float TORQUE_LIMIT = 1.0f;
-constexpr Gimbal_LQR::Gains GAINS{1.95538256f, .12260207f};
+constexpr YawLQR GAINS{1.95538256f, .12260207f};
 
 void Sim(float inertia, float damping, float friction, float stiffness,
          bool noise) {
@@ -48,7 +48,7 @@ void Sim(float inertia, float damping, float friction, float stiffness,
   assert(peak < .12f);
 }
 int main() {
-  constexpr Gimbal_LQR::Gains TEST_GAINS{2, 4};
+  constexpr YawLQR TEST_GAINS{2, 4};
   static_assert(TEST_GAINS.CalculateFeedback(0, 0) == 0);
   static_assert(TEST_GAINS.CalculateFeedback(1, 0) == 2);
   static_assert(TEST_GAINS.CalculateFeedback(0, 1) == 4);
@@ -60,5 +60,5 @@ int main() {
   Sim(INERTIA * 1.2f, .044f, .065f, 0, true);
   Sim(INERTIA, DAMPING, YAW_FC, .75f, true);
   std::cout
-      << "PASS: Gimbal_LQR feedback and simulated compensation/limits.\n";
+      << "PASS: Gimbal feedback and simulated control/limits.\n";
 }
