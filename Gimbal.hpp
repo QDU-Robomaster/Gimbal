@@ -78,6 +78,45 @@ enum class GimbalEvent : uint8_t {
 class Gimbal {
  public:
   /**
+   * @brief 二阶角速度环 LESO 配置参数。
+   *        Configuration parameters for the 2nd-order speed-loop LESO.
+   */
+  struct EsoParam {
+    float omega_o = 0.0f;           ///< 观测器带宽 (rad/s)，<= 0 关闭
+    float max_dist_torque = 4.0f;   ///< 最大扰动补偿力矩限幅 (N·m)
+    float max_total_torque = 9.5f;  ///< 电机总力矩饱和限幅 (N·m)
+  };
+
+  /**
+   * @brief 控制环滤波器配置参数。
+   *        Configuration parameters for control-loop filters.
+   */
+  struct FilterParam {
+    float gyro_lpf_cutoff_hz = 100.0f;    ///< 控制用陀螺仪 LPF 截止频率 (Hz)
+    float pit_base_lpf_cutoff_hz = 20.0f; ///< Pitch 基座角速度 LPF 截止频率 (Hz)
+  };
+
+  /**
+   * @brief 自瞄轨迹前馈、摩擦补偿与 Pitch MIT 参数。
+   *        Feedforward, friction compensation and Pitch MIT parameters.
+   */
+  struct FeedforwardParam {
+    float yaw_dot_ff_gain = 1.0f;        ///< Yaw 速度前馈系数
+    float yaw_ddot_ff_gain = 1.0f;       ///< Yaw 加速度前馈系数
+    float pit_dot_ff_gain = 1.0f;        ///< Pitch 速度前馈系数
+    float pit_ddot_ff_gain = 1.0f;       ///< Pitch 加速度前馈系数
+    float max_yaw_dot_ff = 12.0f;        ///< Yaw 速度前馈限幅 (rad/s)
+    float max_pit_dot_ff = 8.0f;         ///< Pitch 速度前馈限幅 (rad/s)
+    float max_yaw_acc_ff = 4.0f;         ///< Yaw 惯量前馈限幅 (N·m)
+    float max_pit_acc_ff = 3.0f;         ///< Pitch 惯量前馈限幅 (N·m)
+    float yaw_coulomb_fric = 0.0f;       ///< Yaw 库仑摩擦补偿 (N·m)
+    float yaw_fric_vel_eps = 0.4f;       ///< Yaw 库仑摩擦 tanh 平滑速度 (rad/s)
+    float pit_mit_kd = 2.0f;             ///< Pitch MIT 阻尼系数
+    float pit_mit_kp = 0.0f;             ///< Pitch MIT 位置刚度
+    float pit_base_angle_lpf_hz = 10.0f; ///< Pitch 基座倾角 LPF 截止频率 (Hz)
+  };
+
+  /**
    * @brief 云台配置参数。
    *        Gimbal configuration parameters.
    */
@@ -129,6 +168,10 @@ class Gimbal {
     ///< Name of the subscribed gimbal angular velocity Topic
     const char* gimbal_cmd_topic_name;  ///< 订阅的云台控制命令 Topic 名称
     ///< Name of the subscribed gimbal command Topic
+    EsoParam eso_yaw{};      ///< Yaw 角速度环二阶 LESO 参数
+    EsoParam eso_pit{};      ///< Pitch 角速度环二阶 LESO 参数
+    FilterParam filter{};    ///< 控制环滤波器参数
+    FeedforwardParam ff{};   ///< 前馈、摩擦与 Pitch MIT 参数
   };
 
   /**
@@ -208,7 +251,28 @@ class Gimbal {
                             .thread_priority = LibXR::Thread::Priority::MEDIUM,
                             .euler_topic_name = "ahrs_euler",
                             .gyro_topic_name = "bmi088_gyro",
-                            .gimbal_cmd_topic_name = "gimbal_cmd"})
+                            .gimbal_cmd_topic_name = "gimbal_cmd",
+                            .eso_yaw = {.omega_o = 0.0f,
+                                        .max_dist_torque = 4.0f,
+                                        .max_total_torque = 9.5f},
+                            .eso_pit = {.omega_o = 0.0f,
+                                        .max_dist_torque = 4.0f,
+                                        .max_total_torque = 9.5f},
+                            .filter = {.gyro_lpf_cutoff_hz = 100.0f,
+                                       .pit_base_lpf_cutoff_hz = 20.0f},
+                            .ff = {.yaw_dot_ff_gain = 1.0f,
+                                   .yaw_ddot_ff_gain = 1.0f,
+                                   .pit_dot_ff_gain = 1.0f,
+                                   .pit_ddot_ff_gain = 1.0f,
+                                   .max_yaw_dot_ff = 12.0f,
+                                   .max_pit_dot_ff = 8.0f,
+                                   .max_yaw_acc_ff = 4.0f,
+                                   .max_pit_acc_ff = 3.0f,
+                                   .yaw_coulomb_fric = 0.0f,
+                                   .yaw_fric_vel_eps = 0.4f,
+                                   .pit_mit_kd = 2.0f,
+                                   .pit_mit_kp = 0.0f,
+                                   .pit_base_angle_lpf_hz = 10.0f}})
       : cmd_(cmd),
         pid_yaw_angle_(param.pid_yaw_angle),
         pid_yaw_omega_(param.pid_yaw_omega),
@@ -219,6 +283,10 @@ class Gimbal {
         motor_yaw_(&motor_yaw),
         motor_pit_(&motor_pit),
         motor_fold_(&motor_fold),
+        euler_topic_name_(param.euler_topic_name),
+        gyro_topic_name_(param.gyro_topic_name),
+        gimbal_cmd_topic_name_(param.gimbal_cmd_topic_name),
+        referee_(referee),
         pit_max_angle_(param.pit_max_angle),
         pit_min_angle_(param.pit_min_angle),
         pit_lc_(param.pit_lc),
@@ -226,15 +294,20 @@ class Gimbal {
         yaw_k_(param.yaw_k),
         j_pit_(param.j_pit),
         j_yaw_(param.j_yaw),
+        eso_yaw_param_(param.eso_yaw),
+        eso_pit_param_(param.eso_pit),
+        filter_param_(param.filter),
+        ff_param_(param.ff),
         pit_zero_(param.pit_zero),
         yaw_zero_(param.yaw_zero),
+        pit_gyro_filter_(param.filter.gyro_lpf_cutoff_hz),
+        yaw_gyro_filter_(param.filter.gyro_lpf_cutoff_hz),
+        pit_base_omega_filter_(param.filter.pit_base_lpf_cutoff_hz),
+        pit_leso_(param.j_pit, param.eso_pit),
+        yaw_leso_(param.j_yaw, param.eso_yaw),
         patrol_range_(param.patrol_range),
         patrol_omega_(param.patrol_omega),
-        reverse_flag_(param.reverse_flag ? 1.0f : -1.0f),
-        euler_topic_name_(param.euler_topic_name),
-        gyro_topic_name_(param.gyro_topic_name),
-        gimbal_cmd_topic_name_(param.gimbal_cmd_topic_name),
-        referee_(referee) {
+        reverse_flag_(param.reverse_flag ? 1.0f : -1.0f) {
     UNUSED(referee_);
 
     thread_.Create(this, ThreadFunc, "GimbalThread", param.task_stack_depth,
@@ -294,6 +367,7 @@ class Gimbal {
     gyro_suber.StartWaiting();
 
     gimbal->last_online_time_ = LibXR::Timebase::GetMicroseconds();
+    auto last_wakeup_time = LibXR::Timebase::GetMilliseconds();
 
     while (true) {
       if (cmd_suber.Available()) {
@@ -314,7 +388,7 @@ class Gimbal {
       gimbal->Update();
       gimbal->ParseCMD();
       gimbal->Control();
-      LibXR::Thread::Sleep(2);
+      LibXR::Thread::SleepUntil(last_wakeup_time, 2);
     }
   };
 
@@ -375,6 +449,7 @@ class Gimbal {
     last_fold_notify_ = cmd_data_.isfold;
     // 确保不在自定义规划路径模式
     if (cmd_.GetCtrlMode() == CMD::Mode::CMD_OP_CTRL) {
+      last_ai_gimbal_online_ = false;
       if (current_mode_ == GimbalEvent::SET_MODE_LOW_SENSITIVITY) {
         target_yaw_cmd_ += cmd_data_.yaw * this->dt_ * GIMBAL_MAX_SPEED * 0.1f;
         target_pit_cmd_ += cmd_data_.pit * this->dt_ * GIMBAL_MAX_SPEED * 0.1f;
@@ -397,31 +472,38 @@ class Gimbal {
         target_yaw_dot_ = 0.0f;
         target_yaw_ddot_ = 0.0f;
       }
-    }
-    else
-    {
-      if (cmd_.GetAIGimbalStatus())
-      {
+    } else {
+      const bool AI_GIMBAL_ONLINE = cmd_.GetAIGimbalStatus();
+      if (AI_GIMBAL_ONLINE) {
         target_yaw_cmd_ = cmd_data_.yaw;
         target_pit_cmd_ = -cmd_data_.pit;
         target_pit_dot_ = -cmd_data_.pit_dot;
         target_pit_ddot_ = -cmd_data_.pit_ddot;
         target_yaw_dot_ = cmd_data_.yaw_dot;
         target_yaw_ddot_ = cmd_data_.yaw_ddot;
-      }
-      else
-      {
-        if (current_mode_ == GimbalEvent::SET_MODE_AUTOPATROL)
-        {
+        last_ai_gimbal_online_ = true;
+      } else {
+        if (last_ai_gimbal_online_) {
+          cmd_data_.yaw = 0.0f;
+          cmd_data_.pit = 0.0f;
+          target_pit_dot_ = 0.0f;
+          target_pit_ddot_ = 0.0f;
+          target_yaw_dot_ = 0.0f;
+          target_yaw_ddot_ = 0.0f;
+        }
+        last_ai_gimbal_online_ = false;
+        if (current_mode_ == GimbalEvent::SET_MODE_AUTOPATROL) {
           target_pit_cmd_ -=
               patrol_range_ * (2 / M_PI) *
               asin(sin(patrol_omega_ *
                        (LibXR::Timebase::GetMilliseconds() - patrol_start_time))) /
               1000.0f;
           target_yaw_cmd_ += 0.05 * dt_;
-        }
-        else
-        {
+          target_pit_dot_ = 0.0f;
+          target_pit_ddot_ = 0.0f;
+          target_yaw_dot_ = 0.0f;
+          target_yaw_ddot_ = 0.0f;
+        } else {
           target_yaw_cmd_ -= cmd_data_.yaw * this->dt_ * GIMBAL_MAX_SPEED * 1.0f;
           target_pit_cmd_ += cmd_data_.pit * this->dt_ * GIMBAL_MAX_SPEED * 1.0f;
           target_pit_dot_ = 0.0f;
@@ -448,6 +530,8 @@ class Gimbal {
     float target_yaw_cmd_float = 0.0f;
 
     if (current_mode_ == GimbalEvent::SET_MODE_RELAX) {
+      pit_leso_.Reset(gyro_data_.y());
+      yaw_leso_.Reset(gyro_data_.z());
       motor_yaw_->Relax();
       motor_pit_->Relax();
       if (motor_fold_ != nullptr) {
@@ -533,16 +617,20 @@ class Gimbal {
       out_fold = SolveFold(dt_);
     }
 
-    auto yaw_motor_cmd =
-        Motor::MotorCmd({.mode = Motor::ControlMode::MODE_TORQUE,
-                         .torque = out_yaw,
-                         .velocity = last_yaw_omega_,
-                         .kd = 2.0});
+    const float CLAMPED_PIT_KP = std::clamp(ff_param_.pit_mit_kp, 0.0f, 500.0f);
+    const float CLAMPED_PIT_KD = std::clamp(ff_param_.pit_mit_kd, 0.0f, 5.0f);
+
+    auto yaw_motor_cmd = Motor::MotorCmd({
+        .mode = Motor::ControlMode::MODE_TORQUE,
+        .torque = out_yaw,
+    });
     auto pit_motor_cmd = Motor::MotorCmd({
         .mode = Motor::ControlMode::MODE_MIT,
         .torque = out_pit,
-        .velocity = target_pit_velocity_,
-        .kd = 2.0f,
+        .position = target_pit_motor_pos_,
+        .velocity = target_pit_motor_vel_,
+        .kp = CLAMPED_PIT_KP,
+        .kd = CLAMPED_PIT_KD,
     });
 
     auto motor_control = [&](Motor* motor, const Motor::Feedback& fb,
@@ -565,6 +653,29 @@ class Gimbal {
            .velocity = target_fold_omega_,
            .kd = FOLD_MIT_KD});
       motor_control(motor_fold_, motor_fold_feedback_, fold_motor_cmd);
+    }
+
+    if (motor_pit_feedback_.state == 1) {
+      const float PIT_MIT_P =
+          (CLAMPED_PIT_KP > 0.0f)
+              ? CLAMPED_PIT_KP *
+                    (target_pit_motor_pos_ - motor_pit_feedback_.position)
+              : 0.0f;
+      const float PIT_MIT_D =
+          CLAMPED_PIT_KD *
+          (target_pit_motor_vel_ - motor_pit_feedback_.omega);
+      pit_leso_.CommitAppliedTorque(out_pit +
+                                    reverse_flag_ * (PIT_MIT_P + PIT_MIT_D));
+    } else {
+      pit_leso_.Reset(pit_gyro_lpf_);
+      pit_base_omega_filter_.Clear();
+      pit_base_angle_initialized_ = false;
+    }
+
+    if (motor_yaw_feedback_.state == 1) {
+      yaw_leso_.CommitAppliedTorque(out_yaw);
+    } else {
+      yaw_leso_.Reset(yaw_gyro_lpf_);
     }
   }
 
@@ -619,11 +730,15 @@ class Gimbal {
   /* ---- 物理参数 ---- */
   float pit_max_angle_ = 0.0f;               ///< Pitch 轴最大角度限制 (rad)
   float pit_min_angle_ = 0.0f;               ///< Pitch 轴最小角度限制 (rad)
-  [[maybe_unused]] float pit_lc_ = 0.0f;     ///< Pitch 质心距离 × 重力 (m·N)
-  [[maybe_unused]] float pit_theta_ = 0.0f;  ///< Pitch 质心与重力轴线夹角 (rad)
+  float pit_lc_ = 0.0f;                      ///< Pitch 质心距离 × 重力 (m·N)
+  float pit_theta_ = 0.0f;                   ///< Pitch 质心与重力轴线夹角 (rad)
   float yaw_k_ = 0.0f;                       ///< Yaw 轴阻尼系数
   float j_pit_ = 0.0f;                       ///< Pitch 轴转动惯量 (kg·m²)
   float j_yaw_ = 0.0f;                       ///< Yaw 轴转动惯量 (kg·m²)
+  EsoParam eso_yaw_param_{};                 ///< Yaw LESO 参数
+  EsoParam eso_pit_param_{};                 ///< Pitch LESO 参数
+  FilterParam filter_param_{};               ///< 控制环滤波器参数
+  FeedforwardParam ff_param_{};              ///< 前馈/摩擦/Pitch MIT 参数
 
   /* ---- 前馈/目标值 ---- */
   float target_yaw_dot_ = 0.0f;   ///< 目标 Yaw 角速度 (rad/s)
@@ -635,6 +750,141 @@ class Gimbal {
   LibXR::CycleValue<float> yaw_zero_ = 0.0f;  ///< Yaw 轴零点偏移
 
   LibXR::MillisecondTimestamp patrol_start_time = 0.0f;  ///< 巡逻开始时间
+
+  /* ---- 一阶低通滤波器 ---- */
+  class LowPassFilter {
+   public:
+    explicit LowPassFilter(float cutoff_hz = 0.0f) : cutoff_hz_(cutoff_hz) {}
+
+    void Reset(float init_value) {
+      value_ = std::isfinite(init_value) ? init_value : 0.0f;
+      initialized_ = true;
+    }
+
+    void Clear() {
+      value_ = 0.0f;
+      initialized_ = false;
+    }
+
+    float Update(float input, float dt) {
+      if (!std::isfinite(input)) {
+        return value_;
+      }
+      if (!std::isfinite(cutoff_hz_) || cutoff_hz_ <= 0.0f ||
+          !std::isfinite(dt) || dt <= 0.0f) {
+        value_ = input;
+        initialized_ = true;
+        return value_;
+      }
+      if (!initialized_) {
+        value_ = input;
+        initialized_ = true;
+        return value_;
+      }
+      const float OMEGA_C = 2.0f * static_cast<float>(LibXR::PI) * cutoff_hz_;
+      const float ALPHA = (OMEGA_C * dt) / (1.0f + OMEGA_C * dt);
+      value_ += ALPHA * (input - value_);
+      return value_;
+    }
+
+    float Value() const { return value_; }
+
+   private:
+    float cutoff_hz_ = 0.0f;
+    float value_ = 0.0f;
+    bool initialized_ = false;
+  };
+
+  /* ---- 角速度环离散现时二阶 LESO ---- */
+  class SpeedLeso {
+   public:
+    SpeedLeso(float inertia, const EsoParam& param)
+        : inertia_(inertia), param_(param) {}
+
+    bool Enabled() const {
+      return std::isfinite(inertia_) && inertia_ > 1e-6f &&
+             std::isfinite(param_.omega_o) && param_.omega_o > 0.0f;
+    }
+
+    void Reset(float init_omega = 0.0f) {
+      z1_ = std::isfinite(init_omega) ? init_omega : 0.0f;
+      z2_ = 0.0f;
+      last_u_eff_ = 0.0f;
+      initialized_ = true;
+    }
+
+    void Clear() {
+      z1_ = 0.0f;
+      z2_ = 0.0f;
+      last_u_eff_ = 0.0f;
+      initialized_ = false;
+    }
+
+    float Update(float measured_omega, float dt) {
+      if (!Enabled() || !std::isfinite(measured_omega) || !std::isfinite(dt) ||
+          dt <= 0.0f) {
+        return 0.0f;
+      }
+      if (!initialized_) {
+        Reset(measured_omega);
+        return 0.0f;
+      }
+
+      const float STEP_DT = std::min(dt, MAX_STEP_DT);
+      const float Z1_PRED = z1_ + STEP_DT * (z2_ + last_u_eff_ / inertia_);
+      const float BETA = std::exp(-param_.omega_o * STEP_DT);
+      const float ONE_MINUS_BETA = 1.0f - BETA;
+      const float L1 = 1.0f - BETA * BETA;
+      const float L2 = (ONE_MINUS_BETA * ONE_MINUS_BETA) / STEP_DT;
+      const float INNOV = measured_omega - Z1_PRED;
+
+      z1_ = Z1_PRED + L1 * INNOV;
+      z2_ += L2 * INNOV;
+
+      const bool LIMIT_DIST = std::isfinite(param_.max_dist_torque) &&
+                              param_.max_dist_torque > 0.0f;
+      if (LIMIT_DIST) {
+        const float MAX_ACC = param_.max_dist_torque / inertia_;
+        z2_ = std::clamp(z2_, -MAX_ACC, MAX_ACC);
+      }
+
+      if (!std::isfinite(z1_) || !std::isfinite(z2_)) {
+        Reset(measured_omega);
+        return 0.0f;
+      }
+
+      float comp = -inertia_ * z2_;
+      if (LIMIT_DIST) {
+        comp = std::clamp(comp, -param_.max_dist_torque,
+                          param_.max_dist_torque);
+      }
+      return comp;
+    }
+
+    void CommitAppliedTorque(float total_torque) {
+      if (!std::isfinite(total_torque)) {
+        last_u_eff_ = 0.0f;
+        return;
+      }
+      if (std::isfinite(param_.max_total_torque) &&
+          param_.max_total_torque > 0.0f) {
+        last_u_eff_ = std::clamp(total_torque, -param_.max_total_torque,
+                                 param_.max_total_torque);
+      } else {
+        last_u_eff_ = total_torque;
+      }
+    }
+
+   private:
+    static constexpr float MAX_STEP_DT = 0.05f;
+
+    float inertia_ = 0.0f;
+    EsoParam param_{};
+    float z1_ = 0.0f;
+    float z2_ = 0.0f;
+    float last_u_eff_ = 0.0f;
+    bool initialized_ = false;
+  };
 
   /* ---- 折叠距离制动包络 + 非对称加速度限幅控制器 ---- */
   class FoldBrakeController {
@@ -696,8 +946,23 @@ class Gimbal {
   };
 
   /* ---- 运行状态 ---- */
-  float target_pit_cmd_ = 0.0f;  ///< 目标 Pitch 角度
-  float target_pit_velocity_ = 0.0f;  ///< 目标 Pitch 角速度
+  LowPassFilter pit_gyro_filter_{};
+  LowPassFilter yaw_gyro_filter_{};
+  LowPassFilter pit_base_omega_filter_{};
+  SpeedLeso pit_leso_{0.0f, {}};
+  SpeedLeso yaw_leso_{0.0f, {}};
+  float pit_gyro_lpf_ = 0.0f;
+  float yaw_gyro_lpf_ = 0.0f;
+  float pit_base_omega_lpf_ = 0.0f;
+  LibXR::CycleValue<float> pit_base_angle_lpf_ = 0.0f;
+  bool pit_base_angle_initialized_ = false;
+  bool last_ai_gimbal_online_ = false;
+  float eso_pit_comp_ = 0.0f;
+  float eso_yaw_comp_ = 0.0f;
+  float target_pit_cmd_ = 0.0f;        ///< 目标 Pitch 角度
+  float target_pit_velocity_ = 0.0f;   ///< 目标 Pitch 惯性系角速度
+  float target_pit_motor_vel_ = 0.0f;  ///< 解耦后的 Pitch 电机目标角速度
+  float target_pit_motor_pos_ = 0.0f;  ///< Pitch MIT 目标位置
   float target_fold_goal_ = UNFOLD_TARGET_ANGLE;  ///< 折叠目标终点位置 (rad)
   float target_fold_ = UNFOLD_TARGET_ANGLE;       ///< 当前折叠目标位置 (rad)
   FoldBrakeController fold_vel_ctrl_{FOLD_MAX_VEL, FOLD_MAX_ACC,
@@ -812,32 +1077,130 @@ class Gimbal {
    */
   void Solve(float& pit_output, float& yaw_output, float target_pit_angle,
              const LibXR::CycleValue<float>& target_yaw_angle, float dt) {
+    pit_gyro_lpf_ = pit_gyro_filter_.Update(gyro_data_.y(), dt);
+    yaw_gyro_lpf_ = yaw_gyro_filter_.Update(gyro_data_.z(), dt);
+
+    const float PIT_DOT_FF =
+        (std::isfinite(ff_param_.max_pit_dot_ff) &&
+         ff_param_.max_pit_dot_ff > 0.0f)
+            ? std::clamp(target_pit_dot_ * ff_param_.pit_dot_ff_gain,
+                         -ff_param_.max_pit_dot_ff, ff_param_.max_pit_dot_ff)
+            : target_pit_dot_ * ff_param_.pit_dot_ff_gain;
     float target_pit_omega =
-        pid_pit_angle_.Calculate(target_pit_angle, euler_.Pitch(), dt) /*+
-        target_pit_dot_*/;
+        pid_pit_angle_.Calculate(target_pit_angle, euler_.Pitch(), dt) +
+        PIT_DOT_FF;
+    const float PIT_OMEGA_LIMIT = pid_pit_angle_.OutLimit();
+    if (std::isfinite(PIT_OMEGA_LIMIT) && PIT_OMEGA_LIMIT > 0.0f) {
+      target_pit_omega =
+          std::clamp(target_pit_omega, -PIT_OMEGA_LIMIT, PIT_OMEGA_LIMIT);
+    }
     target_pit_velocity_ = target_pit_omega;
 
-    float ff_pit =
-        JFeedforward(target_pit_omega, last_pit_omega_, dt, j_pit_)/* +
-        j_pit_ * target_pit_ddot_*/;
-    float gravity_ff_pit =
+    const float PIT_ACC_FF =
+        (std::isfinite(ff_param_.max_pit_acc_ff) &&
+         ff_param_.max_pit_acc_ff > 0.0f)
+            ? std::clamp(j_pit_ * target_pit_ddot_ * ff_param_.pit_ddot_ff_gain,
+                         -ff_param_.max_pit_acc_ff, ff_param_.max_pit_acc_ff)
+            : j_pit_ * target_pit_ddot_ * ff_param_.pit_ddot_ff_gain;
+    const float GRAVITY_FF_PIT =
         this->pit_lc_ * sinf(euler_.Pitch() + this->pit_theta_);
+    eso_pit_comp_ = pit_leso_.Update(pit_gyro_lpf_, dt);
 
-    gf = gravity_ff_pit;
-    ff = ff_pit;
+    gf = GRAVITY_FF_PIT;
+    ff = PIT_ACC_FF;
 
-    float fb_pit =
-        pid_pit_omega_.Calculate(target_pit_omega, gyro_data_.y(), dt);
-
-    pit_output = fb_pit + /*ff_pit +*/ gravity_ff_pit;
+    const float FB_PIT =
+        pid_pit_omega_.Calculate(target_pit_omega, pit_gyro_lpf_, dt);
+    pit_output = FB_PIT + PIT_ACC_FF + GRAVITY_FF_PIT + eso_pit_comp_;
+    if (std::isfinite(eso_pit_param_.max_total_torque) &&
+        eso_pit_param_.max_total_torque > 0.0f) {
+      pit_output = std::clamp(pit_output, -eso_pit_param_.max_total_torque,
+                              eso_pit_param_.max_total_torque);
+    }
     last_pit_omega_ = target_pit_omega;
 
-    float yaw_error = target_yaw_angle - euler_.Yaw();
-    float target_yaw_omega = pid_yaw_angle_.Calculate(yaw_error, 0.0f, dt);
-    float ff_yaw = JFeedforward(target_yaw_omega, last_yaw_omega_, dt, j_yaw_);
-    float fb_yaw =
-        pid_yaw_omega_.Calculate(target_yaw_omega, gyro_data_.z(), dt);
-    yaw_output = /*ff_yaw +*/ fb_yaw + motor_yaw_feedback_.omega * yaw_k_;
+    const float RAW_PIT_BASE_OMEGA =
+        pit_gyro_lpf_ - reverse_flag_ * motor_pit_feedback_.omega;
+    if (std::isfinite(filter_param_.pit_base_lpf_cutoff_hz) &&
+        filter_param_.pit_base_lpf_cutoff_hz > 0.0f) {
+      pit_base_omega_lpf_ =
+          pit_base_omega_filter_.Update(RAW_PIT_BASE_OMEGA, dt);
+    } else {
+      pit_base_omega_lpf_ = 0.0f;
+    }
+    target_pit_motor_vel_ =
+        reverse_flag_ * (target_pit_omega - pit_base_omega_lpf_);
+
+    if (std::isfinite(ff_param_.pit_mit_kp) && ff_param_.pit_mit_kp > 0.0f) {
+      const LibXR::CycleValue<float> RAW_BASE_ANGLE(
+          euler_.Pitch() - reverse_flag_ * motor_pit_feedback_.position);
+      if (!pit_base_angle_initialized_) {
+        pit_base_angle_lpf_ = RAW_BASE_ANGLE;
+        pit_base_angle_initialized_ = true;
+      } else if (std::isfinite(ff_param_.pit_base_angle_lpf_hz) &&
+                 ff_param_.pit_base_angle_lpf_hz > 0.0f &&
+                 std::isfinite(dt) && dt > 0.0f) {
+        const float ANGLE_DIFF =
+            RAW_BASE_ANGLE - static_cast<float>(pit_base_angle_lpf_);
+        const float OMEGA_C =
+            2.0f * static_cast<float>(LibXR::PI) * ff_param_.pit_base_angle_lpf_hz;
+        const float ALPHA = (OMEGA_C * dt) / (1.0f + OMEGA_C * dt);
+        pit_base_angle_lpf_ = pit_base_angle_lpf_ + ALPHA * ANGLE_DIFF;
+      } else {
+        pit_base_angle_lpf_ = RAW_BASE_ANGLE;
+      }
+      const float DES_MOTOR_POS =
+          reverse_flag_ * (LibXR::CycleValue<float>(target_pit_angle) -
+                           static_cast<float>(pit_base_angle_lpf_));
+      const float POS_ERR =
+          LibXR::CycleValue<float>(DES_MOTOR_POS) - motor_pit_feedback_.position;
+      const float CLAMPED_ERR = std::clamp(POS_ERR, -0.5f, 0.5f);
+      target_pit_motor_pos_ = motor_pit_feedback_.position + CLAMPED_ERR;
+    } else {
+      target_pit_motor_pos_ = 0.0f;
+      pit_base_angle_initialized_ = false;
+    }
+
+    const float YAW_DOT_FF =
+        (std::isfinite(ff_param_.max_yaw_dot_ff) &&
+         ff_param_.max_yaw_dot_ff > 0.0f)
+            ? std::clamp(target_yaw_dot_ * ff_param_.yaw_dot_ff_gain,
+                         -ff_param_.max_yaw_dot_ff, ff_param_.max_yaw_dot_ff)
+            : target_yaw_dot_ * ff_param_.yaw_dot_ff_gain;
+    const float YAW_ERROR = target_yaw_angle - euler_.Yaw();
+    float target_yaw_omega =
+        pid_yaw_angle_.Calculate(YAW_ERROR, 0.0f, dt) + YAW_DOT_FF;
+    const float YAW_OMEGA_LIMIT = pid_yaw_angle_.OutLimit();
+    if (std::isfinite(YAW_OMEGA_LIMIT) && YAW_OMEGA_LIMIT > 0.0f) {
+      target_yaw_omega =
+          std::clamp(target_yaw_omega, -YAW_OMEGA_LIMIT, YAW_OMEGA_LIMIT);
+    }
+
+    const float YAW_ACC_FF =
+        (std::isfinite(ff_param_.max_yaw_acc_ff) &&
+         ff_param_.max_yaw_acc_ff > 0.0f)
+            ? std::clamp(j_yaw_ * target_yaw_ddot_ * ff_param_.yaw_ddot_ff_gain,
+                         -ff_param_.max_yaw_acc_ff, ff_param_.max_yaw_acc_ff)
+            : j_yaw_ * target_yaw_ddot_ * ff_param_.yaw_ddot_ff_gain;
+    const float YAW_FRIC_EPS =
+        (std::isfinite(ff_param_.yaw_fric_vel_eps) &&
+         ff_param_.yaw_fric_vel_eps > 1e-4f)
+            ? ff_param_.yaw_fric_vel_eps
+            : 0.4f;
+    const float YAW_FRIC_FF =
+        motor_yaw_feedback_.omega * yaw_k_ +
+        ff_param_.yaw_coulomb_fric *
+            std::tanh(motor_yaw_feedback_.omega / YAW_FRIC_EPS);
+    eso_yaw_comp_ = yaw_leso_.Update(yaw_gyro_lpf_, dt);
+
+    const float FB_YAW =
+        pid_yaw_omega_.Calculate(target_yaw_omega, yaw_gyro_lpf_, dt);
+    yaw_output = FB_YAW + YAW_ACC_FF + YAW_FRIC_FF + eso_yaw_comp_;
+    if (std::isfinite(eso_yaw_param_.max_total_torque) &&
+        eso_yaw_param_.max_total_torque > 0.0f) {
+      yaw_output = std::clamp(yaw_output, -eso_yaw_param_.max_total_torque,
+                              eso_yaw_param_.max_total_torque);
+    }
     last_yaw_omega_ = target_yaw_omega;
   }
 
@@ -856,28 +1219,25 @@ class Gimbal {
            force_fold;
   }
 
-  /**
-   * @brief 转动惯量前馈计算
-   *
-   * @param target_omega 目标角速度
-   * @param last_omega 上一次角速度
-   * @param dt_ 时间间隔
-   * @param J 转动惯量 kg*m^2
-   * @return float 前馈值
-   */
-  static float JFeedforward(float target_omega, float last_omega, float dt_,
-                            float J) {
-    float feedforward = 0.0f;
-    float delta_omega = target_omega - last_omega;
-    feedforward = (J * delta_omega / dt_);
-    return feedforward;
-  }
-
   void ResetPID() {
     pid_pit_angle_.Reset();
     pid_pit_omega_.Reset();
     pid_yaw_angle_.Reset();
     pid_yaw_omega_.Reset();
+    pit_leso_.Clear();
+    yaw_leso_.Clear();
+    pit_gyro_filter_.Clear();
+    yaw_gyro_filter_.Clear();
+    pit_base_omega_filter_.Clear();
+    pit_base_angle_initialized_ = false;
+    last_ai_gimbal_online_ = false;
+    eso_pit_comp_ = 0.0f;
+    eso_yaw_comp_ = 0.0f;
+    pit_gyro_lpf_ = 0.0f;
+    yaw_gyro_lpf_ = 0.0f;
+    pit_base_omega_lpf_ = 0.0f;
+    target_pit_motor_vel_ = 0.0f;
+    target_pit_motor_pos_ = 0.0f;
     if (motor_fold_ != nullptr) {
       pid_fold_angle_.Reset();
       pid_fold_omega_.Reset();
