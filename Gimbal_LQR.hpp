@@ -238,13 +238,11 @@ class Gimbal_LQR
       if (euler_suber.Available())
       {
         gimbal->euler_ = euler_suber.GetData();
-        gimbal->euler_.Pitch() *= -1.0f;
         euler_suber.StartWaiting();
       }
       if (gyro_suber.Available())
       {
         gimbal->gyro_data_ = gyro_suber.GetData();
-        gimbal->gyro_data_.y() *= -1.0f;
         gyro_suber.StartWaiting();
       }
 
@@ -327,6 +325,10 @@ class Gimbal_LQR
                        (LibXR::Timebase::GetMilliseconds() - patrol_start_time))) /
               1000.0f;
           target_yaw_cmd_ += 1 * dt_;
+          target_pit_dot_ = 0.0f;
+          target_pit_ddot_ = 0.0f;
+          target_yaw_dot_ = 0.0f;
+          target_yaw_ddot_ = 0.0f;
         }
         else
         {
@@ -535,12 +537,12 @@ class Gimbal_LQR
   LibXR::PID<float> pid_pit_omega_;
   Motor* motor_yaw_;
   Motor* motor_pit_;
-  float torque_;
+  float torque_ = 0.0f;
 
-  Motor::Feedback motor_yaw_feedback_;
-  Motor::Feedback motor_pit_feedback_;
+  Motor::Feedback motor_yaw_feedback_{};
+  Motor::Feedback motor_pit_feedback_{};
 
-  CMD::GimbalCMD cmd_data_;
+  CMD::GimbalCMD cmd_data_{};
   Eigen::Matrix<float, 3, 1> gyro_data_ = Eigen::Matrix<float, 3, 1>::Zero();
   LibXR::EulerAngle<float> euler_;
 
@@ -700,10 +702,13 @@ class Gimbal_LQR
    */
   static float JFeedforward(float target_omega, float last_omega, float dt_, float J)
   {
-    float feedforward = 0.0f;
+    if (!std::isfinite(dt_) || dt_ <= 0.0f || !std::isfinite(target_omega) ||
+        !std::isfinite(last_omega) || !std::isfinite(J))
+    {
+      return 0.0f;
+    }
     float delta_omega = target_omega - last_omega;
-    feedforward = (J * delta_omega / dt_);
-    return feedforward;
+    return J * delta_omega / dt_;
   }
 
   /**
