@@ -277,13 +277,11 @@ class Gimbal_PID
       if (euler_suber.Available())
       {
         gimbal->euler_ = euler_suber.GetData();
-        gimbal->euler_.Pitch() *= -1.0f;
         euler_suber.StartWaiting();
       }
       if (gyro_suber.Available())
       {
         gimbal->gyro_data_ = gyro_suber.GetData();
-        gimbal->gyro_data_.y() *= -1.0f;
         gyro_suber.StartWaiting();
       }
 
@@ -366,6 +364,10 @@ class Gimbal_PID
                        (LibXR::Timebase::GetMilliseconds() - patrol_start_time))) /
               1000.0f;
           target_yaw_cmd_ += 1 * dt_;
+          target_pit_dot_ = 0.0f;
+          target_pit_ddot_ = 0.0f;
+          target_yaw_dot_ = 0.0f;
+          target_yaw_ddot_ = 0.0f;
         }
         else
         {
@@ -446,13 +448,13 @@ class Gimbal_PID
   LibXR::PID<float> pid_pit_omega_;
   Motor* motor_yaw_;
   Motor* motor_pit_;
-  float torque_;
+  float torque_ = 0.0f;
 
-  Motor::Feedback motor_yaw_feedback_;
-  Motor::Feedback motor_pit_feedback_;
+  Motor::Feedback motor_yaw_feedback_{};
+  Motor::Feedback motor_pit_feedback_{};
 
-  CMD::GimbalCMD cmd_data_;
-  Eigen::Matrix<float, 3, 1> gyro_data_;
+  CMD::GimbalCMD cmd_data_{};
+  Eigen::Matrix<float, 3, 1> gyro_data_ = Eigen::Matrix<float, 3, 1>::Zero();
   LibXR::EulerAngle<float> euler_;
 
   LibXR::Event gimbal_event_;
@@ -569,9 +571,13 @@ class Gimbal_PID
     float ff_yaw = JFeedforward(target_yaw_omega, last_yaw_omega_, dt_, j_yaw_) +
                    j_yaw_ * target_yaw_ddot_;
     float fb_yaw = pid_yaw_omega_.Calculate(target_yaw_omega, gyro_data_.z(), dt_);
-    float ff_yaw_friction =
-        yaw_fc_ * std::tanh((target_yaw_dot_ + yaw_fc_error_gain_ * yaw_error) /
-                            yaw_fc_smooth_rate_);
+    float ff_yaw_friction = 0.0f;
+    if (yaw_fc_smooth_rate_ > 0.0f)
+    {
+      ff_yaw_friction =
+          yaw_fc_ * std::tanh((target_yaw_dot_ + yaw_fc_error_gain_ * yaw_error) /
+                              yaw_fc_smooth_rate_);
+    }
     yaw_output = ff_yaw + fb_yaw + motor_yaw_feedback_.omega * this->yaw_k_ +
                  ff_yaw_friction;
     last_yaw_omega_ = target_yaw_omega;
@@ -594,10 +600,13 @@ class Gimbal_PID
    */
   static float JFeedforward(float target_omega, float last_omega, float dt_, float J)
   {
-    float feedforward = 0.0f;
+    if (!std::isfinite(dt_) || dt_ <= 0.0f || !std::isfinite(target_omega) ||
+        !std::isfinite(last_omega) || !std::isfinite(J))
+    {
+      return 0.0f;
+    }
     float delta_omega = target_omega - last_omega;
-    feedforward = (J * delta_omega / dt_);
-    return feedforward;
+    return J * delta_omega / dt_;
   }
 
   /**
